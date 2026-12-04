@@ -4,11 +4,21 @@ variable "APP" {
   default = "jellyfin-desktop"
 }
 
-// Upstream app: VERSION is the jellyfin-desktop release, without the v prefix.
-// CI refuses to push a tag that already exists in GHCR.
-variable "VERSION" {
+// Upstream app: UPSTREAM_VERSION is the jellyfin-desktop release, without
+// the v prefix. CI refuses to push a tag that already exists in GHCR, so a
+// change to the image without a new release (the launcher, the packages)
+// needs a new REVISION. VERSION, the image tag, is both together.
+variable "UPSTREAM_VERSION" {
   // renovate: datasource=github-releases depName=jellyfin/jellyfin-desktop
   default = "2.1.0-pre2"
+}
+
+variable "REVISION" {
+  default = "1"
+}
+
+variable "VERSION" {
+  default = "${UPSTREAM_VERSION}-r${REVISION}"
 }
 
 variable "SOURCE" {
@@ -22,7 +32,8 @@ group "default" {
 target "image" {
   inherits = ["docker-metadata-action"]
   args = {
-    VERSION = "${VERSION}"
+    VERSION          = "${VERSION}"
+    UPSTREAM_VERSION = "${UPSTREAM_VERSION}"
   }
   labels = {
     "org.opencontainers.image.source" = "https://github.com/RonaldPhilipsen/containers"

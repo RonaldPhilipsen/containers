@@ -1,16 +1,26 @@
 // Command launcher starts Jellyfin Desktop in an image without a shell.
 //
-// It waits for the compositor's Wayland socket, starts a private D-Bus
-// session bus, and then replaces itself with jellyfin-desktop, so that the
-// client runs as PID 1 and gets SIGTERM directly.
+// It waits for the compositor's Wayland socket, writes the server address
+// and the HDMI audio output into the default profile, starts a private
+// D-Bus session bus, and then replaces itself with jellyfin-desktop, so
+// that the client runs as PID 1 and gets SIGTERM directly.
 //
 // Environment:
 //
-//	QT_QPA_PLATFORM  if "wayland", wait for the Wayland socket
-//	WAYLAND_WAIT     "0" skips the wait (the smoke test uses it)
-//	XDG_RUNTIME_DIR  directory of the Wayland socket
-//	WAYLAND_DISPLAY  socket name or absolute path (default wayland-0)
-//	HOME             home directory written to the passwd entry
+//	QT_QPA_PLATFORM      if "wayland", wait for the Wayland socket
+//	WAYLAND_WAIT         "0" skips the wait (the smoke test uses it)
+//	XDG_RUNTIME_DIR      directory of the Wayland socket
+//	WAYLAND_DISPLAY      socket name or absolute path (default wayland-0)
+//	HOME                 home directory written to the passwd entry
+//	XDG_DATA_HOME        data directory (default $HOME/.local/share)
+//	JELLYFIN_SERVER_URL  if set, the server the client connects to
+//	JELLYFIN_AUDIO       "hdmi" detects the connected HDMI sink, makes it the
+//	                     ALSA default in $HOME/.asoundrc and sets the
+//	                     channels and passthrough to match it
+//	JELLYFIN_AUDIO_SINK  sink names to prefer, separated by commas, for
+//	                     example "marantz,denon": with a TV and an
+//	                     amplifier on separate HDMI ports, the first name
+//	                     that matches a connected sink wins
 package main
 
 import (
@@ -19,6 +29,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -43,6 +54,8 @@ func main() {
 		waitForSocket(socket, 0)
 	}
 
+	configure()
+
 	if err := startBus(); err != nil {
 		log.Printf("%v, continuing without a session bus", err)
 	} else {
@@ -52,6 +65,53 @@ func main() {
 	argv := append([]string{client}, os.Args[1:]...)
 	err := syscall.Exec(client, argv, os.Environ())
 	log.Fatalf("exec %s: %v", client, err)
+}
+
+// configure writes the server address and the detected audio output into
+// the default profile. A failure is logged: the client starts anyway.
+func configure() {
+	values := map[string]map[string]any{}
+	if url := os.Getenv("JELLYFIN_SERVER_URL"); url != "" {
+		values["main"] = map[string]any{"userWebClient": url}
+		log.Printf("server: %s", url)
+	}
+	if os.Getenv("JELLYFIN_AUDIO") == "hdmi" {
+		preferred := sinkNames(os.Getenv("JELLYFIN_AUDIO_SINK"))
+		if s := configureAudio("/sys/class/input", "/dev/snd", os.Getenv("HOME"), preferred); s != nil {
+			values["audio"] = s
+		}
+	}
+	if len(values) == 0 {
+		return
+	}
+	path, err := profileSettingsPath(dataDir())
+	if err == nil {
+		err = setSettings(path, values)
+	}
+	if err != nil {
+		log.Printf("write the settings: %v", err)
+	}
+}
+
+// sinkNames splits a comma-separated list of sink names into lower-case
+// names, without spaces and empty names.
+func sinkNames(list string) []string {
+	var names []string
+	for n := range strings.SplitSeq(list, ",") {
+		if n = strings.ToLower(strings.TrimSpace(n)); n != "" {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
+// dataDir is where jellyfin-desktop keeps its profiles.
+func dataDir() string {
+	base := os.Getenv("XDG_DATA_HOME")
+	if base == "" {
+		base = filepath.Join(os.Getenv("HOME"), ".local", "share")
+	}
+	return filepath.Join(base, "jellyfin-desktop")
 }
 
 // waylandSocket returns the path of the compositor socket, as libwayland

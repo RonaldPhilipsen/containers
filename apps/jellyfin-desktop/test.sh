@@ -40,6 +40,19 @@ if grep -q 'continuing without a session bus' <<<"$OUTPUT"; then
     exit 1
 fi
 
+# The launcher writes the server address into a new default profile. CI has
+# no HDMI sound card, so the audio detection keeps the audio settings.
+OUTPUT=$(run 60 -e QT_QPA_PLATFORM=offscreen -e WAYLAND_WAIT=0 \
+    -e JELLYFIN_SERVER_URL=https://jellyfin.example -e JELLYFIN_AUDIO=hdmi \
+    "$IMAGE" --version 2>&1)
+echo "$OUTPUT"
+grep -q 'launcher: server: https://jellyfin.example' <<<"$OUTPUT"
+grep -q 'launcher: audio: ' <<<"$OUTPUT"
+if grep -q 'write the settings' <<<"$OUTPUT"; then
+    echo "the launcher could not write the settings" >&2
+    exit 1
+fi
+
 # The client runs as PID 1 and stops on SIGTERM, well before the 10s kill.
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" --shm-size=256m -e QT_QPA_PLATFORM=offscreen \
