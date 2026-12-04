@@ -14,7 +14,7 @@ variable "UPSTREAM_VERSION" {
 }
 
 variable "REVISION" {
-  default = "3"
+  default = "4"
 }
 
 variable "VERSION" {
