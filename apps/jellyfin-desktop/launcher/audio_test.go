@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -78,8 +79,8 @@ func TestParseELDTruncated(t *testing.T) {
 	}
 }
 
-// writeFile writes data to path and creates its directory.
-func writeFile(t *testing.T, path, data string) {
+// writeTestFile writes data to path and creates its directory.
+func writeTestFile(t *testing.T, path, data string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
@@ -95,14 +96,14 @@ func TestListHDMIJacks(t *testing.T) {
 	// an order that is not the PCM order.
 	for ev, pcm := range map[string]string{"event10": "8", "event11": "3", "event12": "9", "event13": "7"} {
 		dev := filepath.Join(sys, ev, "device")
-		writeFile(t, filepath.Join(dev, "name"), "HDA Intel PCH HDMI/DP,pcm="+pcm+"\n")
-		writeFile(t, filepath.Join(dev, "device", "id"), "PCH\n")
-		writeFile(t, filepath.Join(dev, "device", "number"), "0\n")
+		writeTestFile(t, filepath.Join(dev, "name"), "HDA Intel PCH HDMI/DP,pcm="+pcm+"\n")
+		writeTestFile(t, filepath.Join(dev, "device", "id"), "PCH\n")
+		writeTestFile(t, filepath.Join(dev, "device", "number"), "0\n")
 	}
 	// Devices that are not HDMI jacks.
-	writeFile(t, filepath.Join(sys, "event0", "device", "name"), "Power Button\n")
-	writeFile(t, filepath.Join(sys, "event14", "device", "name"), "HDA Intel PCH Headphone\n")
-	writeFile(t, filepath.Join(sys, "mice", "device", "name"), "HDMI/DP,pcm=1\n")
+	writeTestFile(t, filepath.Join(sys, "event0", "device", "name"), "Power Button\n")
+	writeTestFile(t, filepath.Join(sys, "event14", "device", "name"), "HDA Intel PCH Headphone\n")
+	writeTestFile(t, filepath.Join(sys, "mice", "device", "name"), "HDMI/DP,pcm=1\n")
 
 	got, err := listHDMIJacks(sys)
 	if err != nil {
@@ -176,22 +177,22 @@ func TestAudioSettings(t *testing.T) {
 		want map[string]any
 	}{
 		{"marantz", marantzELD, map[string]any{
-			"device": "alsa/hdmi:CARD=PCH,DEV=0", "devicetype": "hdmi", "channels": "2.0",
+			"device": "auto", "devicetype": "hdmi", "channels": "2.0",
 			"passthrough.ac3": true, "passthrough.eac3": true, "passthrough.truehd": true,
 			"passthrough.dts": false, "passthrough.dts-hd": false,
 		}},
 		{"philips", philipsELD, map[string]any{
-			"device": "alsa/hdmi:CARD=PCH,DEV=0", "devicetype": "hdmi", "channels": "2.0",
+			"device": "auto", "devicetype": "hdmi", "channels": "2.0",
 			"passthrough.ac3": true, "passthrough.dts": true,
 			"passthrough.eac3": false, "passthrough.dts-hd": false, "passthrough.truehd": false,
 		}},
 		{"7.1 lpcm", surroundELD, map[string]any{
-			"device": "alsa/hdmi:CARD=PCH,DEV=0", "devicetype": "hdmi", "channels": "7.1,5.1,2.0",
+			"device": "auto", "devicetype": "hdmi", "channels": "7.1,5.1,2.0",
 			"passthrough.dts-hd": true,
 			"passthrough.ac3":    false, "passthrough.dts": false, "passthrough.eac3": false, "passthrough.truehd": false,
 		}},
 		{"5.1 lpcm only", makeELD("TV", sad(1, 6)), map[string]any{
-			"device": "alsa/hdmi:CARD=PCH,DEV=0", "devicetype": "basic", "channels": "5.1,2.0",
+			"device": "auto", "devicetype": "basic", "channels": "5.1,2.0",
 			"passthrough.ac3": false, "passthrough.dts": false, "passthrough.eac3": false,
 			"passthrough.dts-hd": false, "passthrough.truehd": false,
 		}},
@@ -225,22 +226,44 @@ func TestCtlElemValueLayout(t *testing.T) {
 	}
 }
 
-// TestDetectAudioLive runs the detection on this machine's sound cards:
-// LAUNCHER_LIVE_AUDIO=1 go test -run Live -v
+func TestAsoundrc(t *testing.T) {
+	caps, _ := parseELD(marantzELD)
+	got := asoundrc(audioChoice{jack: hdmiJack{"PCH", 0, 8, 2}, caps: caps, eld: true})
+	for _, want := range []string{
+		`pcm.!default {`,
+		`strings [ "hdmi:CARD=PCH,DEV=2,AES0=" $AES0 ",AES1=" $AES1 ",AES2=" $AES2 ",AES3=" $AES3 ]`,
+		`description "marantz-AVR (HDMI)"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("asoundrc() has no %q:\n%s", want, got)
+		}
+	}
+	// A name with quotes, or no name, still gives a valid string.
+	got = asoundrc(audioChoice{jack: hdmiJack{"PCH", 0, 3, 0}, caps: sinkCaps{name: "TV \"55\"\\\n"}})
+	if !strings.Contains(got, `description "TV 55 (HDMI)"`) {
+		t.Errorf("asoundrc() did not clean the name:\n%s", got)
+	}
+	got = asoundrc(audioChoice{jack: hdmiJack{"PCH", 0, 7, 1}})
+	if !strings.Contains(got, `description "HDMI 1 (HDMI)"`) {
+		t.Errorf("asoundrc() without a name:\n%s", got)
+	}
+}
+
+// TestDetectAudioLive runs the detection on this machine's sound cards and
+// writes the asoundrc to ASOUNDRC_DIR, for a check with aplay:
+// LAUNCHER_LIVE_AUDIO=1 ASOUNDRC_DIR=/tmp/x go test -run Live -v
 func TestDetectAudioLive(t *testing.T) {
 	if os.Getenv("LAUNCHER_LIVE_AUDIO") != "1" {
 		t.Skip("set LAUNCHER_LIVE_AUDIO=1 to read the real sound cards")
 	}
-	jacks, err := listHDMIJacks("/sys/class/input")
-	if err != nil {
-		t.Fatal(err)
+	c, ok, err := detectAudio("/sys/class/input", "/dev/snd")
+	if err != nil || !ok {
+		t.Fatalf("detectAudio() = %v, %v", ok, err)
 	}
-	p := alsaProbe("/dev/snd")
-	for _, j := range jacks {
-		connected, eld, err := p(j)
-		caps, ok := parseELD(eld)
-		t.Logf("%s pcm %d: connected %v, eld %v %+v, err %v", j.device(), j.pcm, connected, ok, caps, err)
+	t.Logf("settings %v", audioSettings(c))
+	if dir := os.Getenv("ASOUNDRC_DIR"); dir != "" {
+		if err := writeFile(filepath.Join(dir, ".asoundrc"), []byte(asoundrc(c))); err != nil {
+			t.Fatal(err)
+		}
 	}
-	s, err := detectAudio("/sys/class/input", "/dev/snd")
-	t.Logf("settings %v, err %v", s, err)
 }

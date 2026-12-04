@@ -177,10 +177,11 @@ func chooseHDMIOutput(jacks []hdmiJack, p probe) (audioChoice, bool, error) {
 }
 
 // audioSettings returns the jellyfin-desktop audio settings for the choice:
-// the device, the most PCM channels the sink takes, and passthrough of
-// every compressed format the sink decodes.
+// the "auto" device (ALSA default, which asoundrc points at the output),
+// the most PCM channels the sink takes, and passthrough of every compressed
+// format the sink decodes.
 func audioSettings(c audioChoice) map[string]any {
-	s := map[string]any{"device": c.jack.device()}
+	s := map[string]any{"device": "auto"}
 	switch {
 	case c.caps.channels >= 8:
 		s["channels"] = "7.1,5.1,2.0"
@@ -198,6 +199,41 @@ func audioSettings(c audioChoice) map[string]any {
 		s["passthrough."+codec] = on
 	}
 	return s
+}
+
+// asoundrc returns an ALSA configuration that makes "default" the chosen
+// HDMI output, with the sink's name as its description. For passthrough,
+// mpv opens "default:AES0=...,AES3=...": the AES (IEC 958 channel status)
+// arguments go on to the hdmi device. The defaults are those of hdmi.conf.
+func asoundrc(c audioChoice) string {
+	name := c.caps.name
+	if name == "" {
+		name = "HDMI " + strconv.Itoa(c.jack.dev)
+	}
+	desc := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == '"' || r == '\\' {
+			return -1
+		}
+		return r
+	}, name) + " (HDMI)"
+	return fmt.Sprintf(`# Written by the jellyfin-desktop launcher at every start.
+pcm.!default {
+	@args [ AES0 AES1 AES2 AES3 ]
+	@args.AES0 { type integer default 0x04 }
+	@args.AES1 { type integer default 0x82 }
+	@args.AES2 { type integer default 0x00 }
+	@args.AES3 { type integer default 0x02 }
+	type empty
+	slave.pcm {
+		@func concat
+		strings [ "hdmi:CARD=%s,DEV=%d,AES0=" $AES0 ",AES1=" $AES1 ",AES2=" $AES2 ",AES3=" $AES3 ]
+	}
+	hint {
+		show on
+		description "%s"
+	}
+}
+`, c.jack.cardID, c.jack.dev, desc)
 }
 
 // ALSA control ABI (include/uapi/sound/asound.h), 64-bit layout.

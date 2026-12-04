@@ -26,9 +26,11 @@
 # every start:
 #   JELLYFIN_SERVER_URL=<url>  : the server the client connects to
 #   JELLYFIN_AUDIO=hdmi        : find the HDMI output with a sink connected
-#                                (/sys/class/input, /dev/snd) and set the
-#                                audio device, PCM channels and passthrough
-#                                codecs from the sink's ELD
+#                                (/sys/class/input, /dev/snd), make it the
+#                                ALSA default in $HOME/.asoundrc, and set
+#                                the audio device to auto and the PCM
+#                                channels and passthrough codecs from the
+#                                sink's ELD
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS build
 ARG UPSTREAM_VERSION
 ENV DEBIAN_FRONTEND=noninteractive

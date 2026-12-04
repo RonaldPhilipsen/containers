@@ -14,8 +14,9 @@
 //	HOME                 home directory written to the passwd entry
 //	XDG_DATA_HOME        data directory (default $HOME/.local/share)
 //	JELLYFIN_SERVER_URL  if set, the server the client connects to
-//	JELLYFIN_AUDIO       "hdmi" detects the connected HDMI sink and sets the
-//	                     audio device, channels and passthrough to match it
+//	JELLYFIN_AUDIO       "hdmi" detects the connected HDMI sink, makes it the
+//	                     ALSA default in $HOME/.asoundrc and sets the
+//	                     channels and passthrough to match it
 package main
 
 import (
@@ -71,10 +72,17 @@ func configure() {
 		log.Printf("server: %s", url)
 	}
 	if os.Getenv("JELLYFIN_AUDIO") == "hdmi" {
-		if s, err := detectAudio("/sys/class/input", "/dev/snd"); err != nil {
+		if c, ok, err := detectAudio("/sys/class/input", "/dev/snd"); err != nil {
 			log.Printf("audio: %v, keeping the audio settings", err)
-		} else if s != nil {
-			values["audio"] = s
+		} else if ok {
+			// ALSA reads ~/.asoundrc. Without it, "default" is not
+			// the HDMI output, so the settings stay as they are.
+			rc := filepath.Join(os.Getenv("HOME"), ".asoundrc")
+			if err := writeFile(rc, []byte(asoundrc(c))); err != nil {
+				log.Printf("audio: write %s: %v, keeping the audio settings", rc, err)
+			} else {
+				values["audio"] = audioSettings(c)
+			}
 		}
 	}
 	if len(values) == 0 {
@@ -89,34 +97,32 @@ func configure() {
 	}
 }
 
-// detectAudio returns the audio settings for the HDMI sink that is
-// connected now, or nil if there is none.
-func detectAudio(sysInput, devSnd string) (map[string]any, error) {
+// detectAudio finds the HDMI output with a sink connected now. It reports
+// false if there is none.
+func detectAudio(sysInput, devSnd string) (audioChoice, bool, error) {
 	jacks, err := listHDMIJacks(sysInput)
 	if err != nil {
-		return nil, err
+		return audioChoice{}, false, err
 	}
 	if len(jacks) == 0 {
-		return nil, fmt.Errorf("no HDMI audio outputs")
+		return audioChoice{}, false, fmt.Errorf("no HDMI audio outputs")
 	}
 	c, ok, err := chooseHDMIOutput(jacks, alsaProbe(devSnd))
 	if !ok {
 		if err != nil {
-			return nil, err
+			return audioChoice{}, false, err
 		}
 		log.Printf("audio: no HDMI sink connected, keeping the audio settings")
-		return nil, nil
+		return audioChoice{}, false, nil
 	}
-	s := audioSettings(c)
-	switch {
-	case c.eld:
+	if c.eld {
 		log.Printf("audio: %s on %s (pcm %d), %d channels, passthrough %v",
 			c.caps.name, c.jack.device(), c.jack.pcm, c.caps.channels, sortedKeys(c.caps.codecs))
-	default:
+	} else {
 		log.Printf("audio: %s (pcm %d) is connected but reports no ELD, using stereo",
 			c.jack.device(), c.jack.pcm)
 	}
-	return s, nil
+	return c, true, nil
 }
 
 func sortedKeys(m map[string]bool) []string {

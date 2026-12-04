@@ -39,8 +39,8 @@ func TestProfileSettingsPathNew(t *testing.T) {
 
 func TestProfileSettingsPathExisting(t *testing.T) {
 	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "profiles.json"), `{"defaultProfile": "a1b2"}`)
-	writeFile(t, filepath.Join(dir, "profiles", "a1b2", "profile.json"), `{"name": "Living room"}`)
+	writeTestFile(t, filepath.Join(dir, "profiles.json"), `{"defaultProfile": "a1b2"}`)
+	writeTestFile(t, filepath.Join(dir, "profiles", "a1b2", "profile.json"), `{"name": "Living room"}`)
 	path, err := profileSettingsPath(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +55,7 @@ func TestProfileSettingsPathExisting(t *testing.T) {
 
 func TestProfileSettingsPathMissingProfile(t *testing.T) {
 	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "profiles.json"), `{"defaultProfile": "gone"}`)
+	writeTestFile(t, filepath.Join(dir, "profiles.json"), `{"defaultProfile": "gone"}`)
 	path, err := profileSettingsPath(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +81,7 @@ func TestSetSettingsNew(t *testing.T) {
 
 func TestSetSettingsKeepsOtherKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "jellyfin-desktop.conf")
-	writeFile(t, path, `{
+	writeTestFile(t, path, `{
     "sections": {
         "audio": {"device": "auto", "normalize": false},
         "video": {"refreshrate.auto_switch": true}
@@ -116,7 +116,7 @@ func TestSetSettingsKeepsOtherKeys(t *testing.T) {
 
 func TestSetSettingsBrokenFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "jellyfin-desktop.conf")
-	writeFile(t, path, `{not json`)
+	writeTestFile(t, path, `{not json`)
 	if err := setSettings(path, map[string]map[string]any{"main": {"a": "b"}}); err == nil {
 		t.Error("setSettings() on a broken file = nil; want an error")
 	}

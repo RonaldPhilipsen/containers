@@ -78,15 +78,20 @@ func setSettings(path string, values map[string]map[string]any) error {
 	return writeJSON(path, doc)
 }
 
-// writeJSON writes v to path through a temporary file and a rename, so a
-// crash never leaves a half-written file.
+// writeJSON writes v to path as indented JSON.
 func writeJSON(path string, v any) error {
 	b, err := json.MarshalIndent(v, "", "    ")
 	if err != nil {
 		return err
 	}
+	return writeFile(path, append(b, '\n'))
+}
+
+// writeFile writes data to path through a temporary file and a rename, so
+// a crash never leaves a half-written file.
+func writeFile(path string, data []byte) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
