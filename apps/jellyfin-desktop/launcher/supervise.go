@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -8,6 +9,9 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Restart delays: the first restart waits restartMin, every quick crash
@@ -70,54 +74,76 @@ func (s *supervisor) stop(sig syscall.Signal) {
 	defer s.mu.Unlock()
 	s.stopping = true
 	if s.child == 0 {
-		os.Exit(0)
+		exit(0)
 	}
 	_ = syscall.Kill(s.child, sig)
 }
 
-// run starts argv and waits until it exits.
-func (s *supervisor) run(argv []string) (syscall.WaitStatus, error) {
+// start starts argv as the child.
+func (s *supervisor) start(argv []string) (*os.Process, error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	p, err := os.StartProcess(argv[0], argv, &os.ProcAttr{
 		Env:   os.Environ(),
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
 	})
 	if err != nil {
-		s.mu.Unlock()
-		return 0, err
+		return nil, err
 	}
 	s.child = p.Pid
-	s.mu.Unlock()
+	return p, nil
+}
+
+// wait waits until the child exits.
+func (s *supervisor) wait(p *os.Process) syscall.WaitStatus {
 	ws := <-s.exited
 	_ = p.Release()
-	return ws, nil
+	return ws
 }
 
 // supervise runs prepare and then argv, again and again, until argv exits
 // with code 0 or the supervisor gets SIGTERM or SIGINT. It returns the
 // exit code for the launcher. A crash, or a client that loses its Wayland
 // display (Qt exits with code 1), leads to a restart after a delay.
-func supervise(s *supervisor, argv []string, prepare func()) int {
-	delay := restartMin
-	for {
-		prepare()
-		start := time.Now()
-		ws, err := s.run(argv)
-		switch {
-		case err != nil:
+//
+// Every start is a trace: the span "client.start" covers the restart
+// delay, prepare and the start of the client, and ends once it runs.
+func supervise(s *supervisor, argv []string, prepare func(context.Context)) int {
+	delay := time.Duration(0)
+	for attempt := 1; ; attempt++ {
+		ctx, span := tracer.Start(context.Background(), "client.start",
+			trace.WithAttributes(attribute.Int("client.start.attempt", attempt)))
+		if delay > 0 {
+			_, wait := tracer.Start(ctx, "restart.delay")
+			time.Sleep(delay)
+			wait.End()
+		}
+		prepare(ctx)
+		p, err := s.start(argv)
+		if err != nil {
+			spanError(span, err)
+			span.End()
 			log.Printf("start %s: %v", argv[0], err)
 			return 1
+		}
+		span.End()
+		recordStart(ctx)
+		start := time.Now()
+		ws := s.wait(p)
+		recordExit(ctx, ws)
+		switch {
 		case s.isStopping():
 			return exitCode(ws)
 		case ws.Exited() && ws.ExitStatus() == 0:
 			return 0
 		}
-		if time.Since(start) >= stableAfter {
+		switch {
+		case delay == 0 || time.Since(start) >= stableAfter:
 			delay = restartMin
+		default:
+			delay = min(2*delay, restartMax)
 		}
 		log.Printf("%s %s, restarting in %s", argv[0], describe(ws), delay)
-		time.Sleep(delay)
-		delay = min(2*delay, restartMax)
 	}
 }
 

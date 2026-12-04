@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"log"
@@ -20,20 +21,25 @@ import (
 // in home/.asoundrc and returns the jellyfin-desktop audio settings for its
 // sink. It returns nil if there is no HDMI sink or a step fails: the
 // settings then stay as they are. preferred holds lower-case sink names.
-func configureAudio(sysInput, devSnd, home string, preferred []string) map[string]any {
+func configureAudio(ctx context.Context, sysInput, devSnd, home string, preferred []string) map[string]any {
+	_, span := tracer.Start(ctx, "audio.detect")
+	defer span.End()
 	jacks, err := listHDMIJacks(sysInput)
 	var c *audioChoice
 	if err == nil {
 		c, err = chooseHDMIOutput(jacks, alsaProbe(devSnd), preferred)
 	}
+	recordSink(c)
 	switch {
 	case err != nil:
+		spanError(span, err)
 		log.Printf("audio: %v, keeping the audio settings", err)
 		return nil
 	case c == nil:
 		log.Printf("audio: no HDMI sink connected, keeping the audio settings")
 		return nil
 	}
+	span.SetAttributes(sinkAttributes(c)...)
 	if len(preferred) > 0 && !c.preferred {
 		log.Printf("audio: no connected sink matches JELLYFIN_AUDIO_SINK, using the first one")
 	}
@@ -48,6 +54,7 @@ func configureAudio(sysInput, devSnd, home string, preferred []string) map[strin
 	// output, so the settings stay as they are.
 	rc := filepath.Join(home, ".asoundrc")
 	if err := writeFile(rc, []byte(asoundrc(c))); err != nil {
+		spanError(span, err)
 		log.Printf("audio: %v, keeping the audio settings", err)
 		return nil
 	}

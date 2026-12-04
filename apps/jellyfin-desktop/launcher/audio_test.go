@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -266,7 +267,7 @@ func TestConfigureAudioLive(t *testing.T) {
 		t.Skip("set LAUNCHER_LIVE_AUDIO=1 to read the real sound cards")
 	}
 	home := t.TempDir()
-	s := configureAudio("/sys/class/input", "/dev/snd", home, sinkNames(os.Getenv("JELLYFIN_AUDIO_SINK")))
+	s := configureAudio(context.Background(), "/sys/class/input", "/dev/snd", home, sinkNames(os.Getenv("JELLYFIN_AUDIO_SINK")))
 	if s == nil {
 		t.Fatal("configureAudio() = nil")
 	}

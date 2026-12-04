@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,7 +28,7 @@ func TestSuperviseRestartsUntilCleanExit(t *testing.T) {
 	script := `n=$(cat "$1" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$1"
 case $n in 1) exit 1;; 2) kill -KILL $$;; *) exit 0;; esac`
 	prepared := 0
-	code := supervise(testSupervisor(), []string{"/bin/sh", "-c", script, "sh", count}, func() { prepared++ })
+	code := supervise(testSupervisor(), []string{"/bin/sh", "-c", script, "sh", count}, func(context.Context) { prepared++ })
 	if code != 0 {
 		t.Errorf("supervise() = %d; want 0", code)
 	}
@@ -37,7 +38,7 @@ case $n in 1) exit 1;; 2) kill -KILL $$;; *) exit 0;; esac`
 }
 
 func TestSuperviseStartError(t *testing.T) {
-	if code := supervise(testSupervisor(), []string{"/nonexistent"}, func() {}); code != 1 {
+	if code := supervise(testSupervisor(), []string{"/nonexistent"}, func(context.Context) {}); code != 1 {
 		t.Errorf("supervise() = %d; want 1", code)
 	}
 }
@@ -53,7 +54,7 @@ func TestSuperviseForwardsSIGTERM(t *testing.T) {
 	go func() {
 		// Exits with 3 on SIGTERM, so the code shows that the signal
 		// reached the child and that its exit code comes back.
-		done <- supervise(s, []string{"/bin/sh", "-c", `trap 'exit 3' TERM; while :; do sleep 0.05; done`}, func() {})
+		done <- supervise(s, []string{"/bin/sh", "-c", `trap 'exit 3' TERM; while :; do sleep 0.05; done`}, func(context.Context) {})
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -88,7 +89,7 @@ func TestSuperviseReapsOrphans(t *testing.T) {
 		t.Skip(err)
 	}
 	pidFile := filepath.Join(t.TempDir(), "pid")
-	code := supervise(testSupervisor(), []string{"/bin/sh", "-c", `sleep 0.1 & echo $! > "$1"; exit 0`, "sh", pidFile}, func() {})
+	code := supervise(testSupervisor(), []string{"/bin/sh", "-c", `sleep 0.1 & echo $! > "$1"; exit 0`, "sh", pidFile}, func(context.Context) {})
 	if code != 0 {
 		t.Fatalf("supervise() = %d; want 0", code)
 	}

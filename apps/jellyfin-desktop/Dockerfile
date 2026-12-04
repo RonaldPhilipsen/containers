@@ -31,6 +31,10 @@
 #                                the audio device to auto and the PCM
 #                                channels and passthrough codecs from the
 #                                sink's ELD
+#   OTEL_EXPORTER_OTLP_ENDPOINT: an OTLP/HTTP collector, for example
+#                                http://collector:4318. The launcher then
+#                                sends metrics and start traces. The other
+#                                OTEL_* variables work as in every OTel SDK
 #   JELLYFIN_AUDIO_SINK=<names>: sink names to prefer, separated by commas
 #                                (case ignored, part of the name is enough),
 #                                for an amplifier on a separate HDMI port.
@@ -76,10 +80,13 @@ RUN \
 
 
 FROM docker.io/library/golang:1.27@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS launcher
+ARG VERSION=devel
 WORKDIR /src
+COPY launcher/go.mod launcher/go.sum ./
+RUN go mod download && go mod verify
 COPY launcher/ ./
 RUN go test ./...
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/launcher .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/launcher .
 
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
