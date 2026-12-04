@@ -1,16 +1,21 @@
 // Command launcher starts Jellyfin Desktop in an image without a shell.
 //
-// It waits for the compositor's Wayland socket, starts a private D-Bus
-// session bus, and then replaces itself with jellyfin-desktop, so that the
-// client runs as PID 1 and gets SIGTERM directly.
+// It waits for the compositor's Wayland socket, writes the server address
+// and the HDMI audio output into the default profile, starts a private
+// D-Bus session bus, and then replaces itself with jellyfin-desktop, so
+// that the client runs as PID 1 and gets SIGTERM directly.
 //
 // Environment:
 //
-//	QT_QPA_PLATFORM  if "wayland", wait for the Wayland socket
-//	WAYLAND_WAIT     "0" skips the wait (the smoke test uses it)
-//	XDG_RUNTIME_DIR  directory of the Wayland socket
-//	WAYLAND_DISPLAY  socket name or absolute path (default wayland-0)
-//	HOME             home directory written to the passwd entry
+//	QT_QPA_PLATFORM      if "wayland", wait for the Wayland socket
+//	WAYLAND_WAIT         "0" skips the wait (the smoke test uses it)
+//	XDG_RUNTIME_DIR      directory of the Wayland socket
+//	WAYLAND_DISPLAY      socket name or absolute path (default wayland-0)
+//	HOME                 home directory written to the passwd entry
+//	XDG_DATA_HOME        data directory (default $HOME/.local/share)
+//	JELLYFIN_SERVER_URL  if set, the server the client connects to
+//	JELLYFIN_AUDIO       "hdmi" detects the connected HDMI sink and sets the
+//	                     audio device, channels and passthrough to match it
 package main
 
 import (
@@ -19,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"syscall"
 	"time"
 )
@@ -43,6 +49,8 @@ func main() {
 		waitForSocket(socket, 0)
 	}
 
+	configure()
+
 	if err := startBus(); err != nil {
 		log.Printf("%v, continuing without a session bus", err)
 	} else {
@@ -52,6 +60,81 @@ func main() {
 	argv := append([]string{client}, os.Args[1:]...)
 	err := syscall.Exec(client, argv, os.Environ())
 	log.Fatalf("exec %s: %v", client, err)
+}
+
+// configure writes the server address and the detected audio output into
+// the default profile. A failure is logged: the client starts anyway.
+func configure() {
+	values := map[string]map[string]any{}
+	if url := os.Getenv("JELLYFIN_SERVER_URL"); url != "" {
+		values["main"] = map[string]any{"userWebClient": url}
+		log.Printf("server: %s", url)
+	}
+	if os.Getenv("JELLYFIN_AUDIO") == "hdmi" {
+		if s, err := detectAudio("/sys/class/input", "/dev/snd"); err != nil {
+			log.Printf("audio: %v, keeping the audio settings", err)
+		} else if s != nil {
+			values["audio"] = s
+		}
+	}
+	if len(values) == 0 {
+		return
+	}
+	path, err := profileSettingsPath(dataDir())
+	if err == nil {
+		err = setSettings(path, values)
+	}
+	if err != nil {
+		log.Printf("write the settings: %v", err)
+	}
+}
+
+// detectAudio returns the audio settings for the HDMI sink that is
+// connected now, or nil if there is none.
+func detectAudio(sysInput, devSnd string) (map[string]any, error) {
+	jacks, err := listHDMIJacks(sysInput)
+	if err != nil {
+		return nil, err
+	}
+	if len(jacks) == 0 {
+		return nil, fmt.Errorf("no HDMI audio outputs")
+	}
+	c, ok, err := chooseHDMIOutput(jacks, alsaProbe(devSnd))
+	if !ok {
+		if err != nil {
+			return nil, err
+		}
+		log.Printf("audio: no HDMI sink connected, keeping the audio settings")
+		return nil, nil
+	}
+	s := audioSettings(c)
+	switch {
+	case c.eld:
+		log.Printf("audio: %s on %s (pcm %d), %d channels, passthrough %v",
+			c.caps.name, c.jack.device(), c.jack.pcm, c.caps.channels, sortedKeys(c.caps.codecs))
+	default:
+		log.Printf("audio: %s (pcm %d) is connected but reports no ELD, using stereo",
+			c.jack.device(), c.jack.pcm)
+	}
+	return s, nil
+}
+
+func sortedKeys(m map[string]bool) []string {
+	var keys []string
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// dataDir is where jellyfin-desktop keeps its profiles.
+func dataDir() string {
+	base := os.Getenv("XDG_DATA_HOME")
+	if base == "" {
+		base = filepath.Join(os.Getenv("HOME"), ".local", "share")
+	}
+	return filepath.Join(base, "jellyfin-desktop")
 }
 
 // waylandSocket returns the path of the compositor socket, as libwayland

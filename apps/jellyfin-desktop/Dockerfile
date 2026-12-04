@@ -21,8 +21,16 @@
 #   /dev/snd                            : sound card for mpv (ALSA)
 #   /dev/shm                            : a memory emptyDir, QtWebEngine
 #                                         needs more than the 64 MiB default
+#
+# Optional environment for the launcher, applied to the default profile at
+# every start:
+#   JELLYFIN_SERVER_URL=<url>  : the server the client connects to
+#   JELLYFIN_AUDIO=hdmi        : find the HDMI output with a sink connected
+#                                (/sys/class/input, /dev/snd) and set the
+#                                audio device, PCM channels and passthrough
+#                                codecs from the sink's ELD
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS build
-ARG VERSION
+ARG UPSTREAM_VERSION
 ENV DEBIAN_FRONTEND=noninteractive
 # Build-Depends from the upstream debian/control, plus ninja and git.
 RUN \
@@ -37,9 +45,9 @@ RUN \
         qt6-base-dev qt6-base-private-dev qt6-declarative-dev \
         qt6-webengine-dev qt6-wayland-dev \
     && rm -rf /var/lib/apt/lists/*
-# The tag has a v prefix. VERSION may or may not have one.
+# The tag has a v prefix. UPSTREAM_VERSION may or may not have one.
 RUN git clone --depth 1 --recurse-submodules --shallow-submodules \
-        --branch "v${VERSION#v}" https://github.com/jellyfin/jellyfin-desktop.git /src
+        --branch "v${UPSTREAM_VERSION#v}" https://github.com/jellyfin/jellyfin-desktop.git /src
 WORKDIR /src
 # MpvQt comes from the bundled submodule, as in upstream dev/linux/build.sh.
 RUN \
