@@ -24,9 +24,17 @@
 //	                     example "marantz,denon": with a TV and an
 //	                     amplifier on separate HDMI ports, the first name
 //	                     that matches a connected sink wins
+//	OTEL_EXPORTER_OTLP_ENDPOINT
+//	                     an OTLP/HTTP collector: the launcher sends metrics
+//	                     (client starts, exits, uptime, the audio sink) and
+//	                     a trace per client start. The other OTEL_*
+//	                     variables (OTEL_SERVICE_NAME,
+//	                     OTEL_RESOURCE_ATTRIBUTES, OTEL_METRIC_EXPORT_INTERVAL
+//	                     and so on) work as in every OTel SDK
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -48,6 +56,9 @@ func main() {
 	log.SetFlags(0)
 	log.SetPrefix("launcher: ")
 	s := newSupervisor()
+	if err := setupTelemetry(context.Background()); err != nil {
+		log.Printf("telemetry: %v, continuing without it", err)
+	}
 
 	socket := ""
 	if os.Getenv("QT_QPA_PLATFORM") == "wayland" && os.Getenv("WAYLAND_WAIT") != "0" {
@@ -66,18 +77,20 @@ func main() {
 
 	// Before every start: wait for the compositor, which restarts on
 	// hotplug, and detect the HDMI sink again.
-	prepare := func() {
+	prepare := func(ctx context.Context) {
 		if socket != "" {
+			_, span := tracer.Start(ctx, "wayland.wait")
 			waitForSocket(socket, 0)
+			span.End()
 		}
-		configure()
+		configure(ctx)
 	}
-	os.Exit(supervise(s, append([]string{client}, os.Args[1:]...), prepare))
+	exit(supervise(s, append([]string{client}, os.Args[1:]...), prepare))
 }
 
 // configure writes the server address and the detected audio output into
 // the default profile. A failure is logged: the client starts anyway.
-func configure() {
+func configure(ctx context.Context) {
 	values := map[string]map[string]any{}
 	if url := os.Getenv("JELLYFIN_SERVER_URL"); url != "" {
 		values["main"] = map[string]any{"userWebClient": url}
@@ -85,18 +98,21 @@ func configure() {
 	}
 	if os.Getenv("JELLYFIN_AUDIO") == "hdmi" {
 		preferred := sinkNames(os.Getenv("JELLYFIN_AUDIO_SINK"))
-		if s := configureAudio("/sys/class/input", "/dev/snd", os.Getenv("HOME"), preferred); s != nil {
+		if s := configureAudio(ctx, "/sys/class/input", "/dev/snd", os.Getenv("HOME"), preferred); s != nil {
 			values["audio"] = s
 		}
 	}
 	if len(values) == 0 {
 		return
 	}
+	_, span := tracer.Start(ctx, "settings.write")
+	defer span.End()
 	path, err := profileSettingsPath(dataDir())
 	if err == nil {
 		err = setSettings(path, values)
 	}
 	if err != nil {
+		spanError(span, err)
 		log.Printf("write the settings: %v", err)
 	}
 }

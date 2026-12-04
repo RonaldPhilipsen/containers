@@ -40,6 +40,18 @@ if grep -q 'continuing without a session bus' <<<"$OUTPUT"; then
     exit 1
 fi
 
+# With an OTLP endpoint that does not answer, the launcher still starts the
+# client and exits: the telemetry flush at exit gives up after 3 seconds.
+START=$(date +%s)
+OUTPUT=$(run 30 -e QT_QPA_PLATFORM=offscreen -e WAYLAND_WAIT=0 \
+    -e OTEL_EXPORTER_OTLP_ENDPOINT=http://192.0.2.1:4318 "$IMAGE" --version 2>&1)
+echo "$OUTPUT"
+grep -qi 'jellyfin' <<<"$OUTPUT"
+if [ $(( $(date +%s) - START )) -ge 15 ]; then
+    echo "an unreachable OTLP endpoint delayed the exit" >&2
+    exit 1
+fi
+
 # The launcher writes the server address into a new default profile. CI has
 # no HDMI sound card, so the audio detection keeps the audio settings.
 OUTPUT=$(run 60 -e QT_QPA_PLATFORM=offscreen -e WAYLAND_WAIT=0 \
