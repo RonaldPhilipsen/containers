@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Smoke test for the jellyfin-desktop image. Usage: test.sh <image>
 # There is no compositor in CI, so the checks use the offscreen Qt platform.
+# Docker adds no passwd entry for the image user, as in a pod.
 # Every container gets a time limit, so a hang fails the test.
 set -euo pipefail
 IMAGE="$1"
@@ -21,21 +22,14 @@ run() {
     docker rm -f "$NAME" >/dev/null 2>&1 || true
 }
 
-# Every shared library of the binary and of the Qt Wayland plugin resolves.
-# shellcheck disable=SC2016 # the script runs inside the container
-MISSING=$(run 60 --entrypoint sh "$IMAGE" -c '
-    for f in /usr/bin/jellyfin-desktop \
-             /usr/lib/x86_64-linux-gnu/qt6/plugins/platforms/libqwayland*.so \
-             /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so; do
-        ldd "$f" | sed "s|^|$f: |"
-    done' | grep 'not found' || true)
-if [ -n "$MISSING" ]; then
-    echo "missing shared libraries:" >&2
-    echo "$MISSING" >&2
+# The image is FROM scratch: there is no shell. The Dockerfile already
+# checks that every library resolves.
+if docker run --rm --entrypoint /bin/sh "$IMAGE" -c true >/dev/null 2>&1; then
+    echo "expected no /bin/sh in a scratch image" >&2
     exit 1
 fi
 
-# The client starts and prints its version through the entrypoint. The uid
+# The client starts and prints its version through the launcher. The uid
 # has no passwd entry, as in a pod, so this also covers the D-Bus start.
 OUTPUT=$(run 60 -e QT_QPA_PLATFORM=offscreen -e WAYLAND_WAIT=0 \
     "$IMAGE" --version 2>&1)
