@@ -31,6 +31,10 @@
 #                                the audio device to auto and the PCM
 #                                channels and passthrough codecs from the
 #                                sink's ELD
+#   JELLYFIN_AUDIO_SINK=<names>: sink names to prefer, separated by commas
+#                                (case ignored, part of the name is enough),
+#                                for an amplifier on a separate HDMI port.
+#                                If none is connected, the first sink wins
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS build
 ARG UPSTREAM_VERSION
 ENV DEBIAN_FRONTEND=noninteractive

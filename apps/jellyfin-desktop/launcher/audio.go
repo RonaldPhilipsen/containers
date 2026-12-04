@@ -149,11 +149,15 @@ type audioChoice struct {
 	eld  bool // caps come from the ELD
 }
 
-// chooseHDMIOutput returns the first output whose sink reports audio in its
-// ELD. If no sink does, it returns the first connected output, with stereo
-// only. It reports false if nothing is connected.
-func chooseHDMIOutput(jacks []hdmiJack, p probe) (audioChoice, bool, error) {
+// chooseHDMIOutput picks the HDMI output for audio. With preferred sink
+// names, it returns the first output whose sink name contains one of them
+// (case ignored), in the order of the list. Otherwise, or if no sink
+// matches, it returns the first output whose sink reports audio in its ELD.
+// If no sink does, it returns the first connected output, with stereo only.
+// It reports false if nothing is connected.
+func chooseHDMIOutput(jacks []hdmiJack, p probe, preferred []string) (audioChoice, bool, error) {
 	var firstErr error
+	var sinks []audioChoice
 	var fallback *audioChoice
 	for _, j := range jacks {
 		connected, eld, err := p(j)
@@ -164,11 +168,24 @@ func chooseHDMIOutput(jacks []hdmiJack, p probe) (audioChoice, bool, error) {
 			continue
 		}
 		if caps, ok := parseELD(eld); ok {
-			return audioChoice{jack: j, caps: caps, eld: true}, true, nil
-		}
-		if connected && fallback == nil {
+			sinks = append(sinks, audioChoice{jack: j, caps: caps, eld: true})
+		} else if connected && fallback == nil {
 			fallback = &audioChoice{jack: j, caps: sinkCaps{channels: 2, codecs: map[string]bool{}}}
 		}
+	}
+	for _, want := range preferred {
+		want = strings.ToLower(strings.TrimSpace(want))
+		if want == "" {
+			continue
+		}
+		for _, c := range sinks {
+			if strings.Contains(strings.ToLower(c.caps.name), want) {
+				return c, true, nil
+			}
+		}
+	}
+	if len(sinks) > 0 {
+		return sinks[0], true, nil
 	}
 	if fallback != nil {
 		return *fallback, true, nil

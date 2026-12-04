@@ -138,24 +138,31 @@ var pchJacks = []hdmiJack{{"PCH", 0, 3, 0}, {"PCH", 0, 7, 1}, {"PCH", 0, 8, 2}, 
 func TestChooseHDMIOutput(t *testing.T) {
 	ioErr := errors.New("io error")
 	tests := []struct {
-		name    string
-		results map[int]probeResult
-		wantDev string
-		wantELD bool
-		ok      bool
-		wantErr bool
+		name      string
+		results   map[int]probeResult
+		preferred []string
+		wantDev   string
+		wantELD   bool
+		ok        bool
+		wantErr   bool
 	}{
-		{"nothing connected", map[int]probeResult{}, "", false, false, false},
-		{"sink on the second output", map[int]probeResult{7: {true, philipsELD, nil}}, "alsa/hdmi:CARD=PCH,DEV=1", true, true, false},
+		{"nothing connected", map[int]probeResult{}, nil, "", false, false, false},
+		{"sink on the second output", map[int]probeResult{7: {true, philipsELD, nil}}, nil, "alsa/hdmi:CARD=PCH,DEV=1", true, true, false},
 		{"sink with audio wins over a monitor without",
-			map[int]probeResult{3: {true, nil, nil}, 8: {true, marantzELD, nil}}, "alsa/hdmi:CARD=PCH,DEV=2", true, true, false},
-		{"connected without an ELD", map[int]probeResult{9: {true, nil, nil}}, "alsa/hdmi:CARD=PCH,DEV=3", false, true, false},
-		{"error on one output", map[int]probeResult{3: {false, nil, ioErr}, 7: {true, marantzELD, nil}}, "alsa/hdmi:CARD=PCH,DEV=1", true, true, false},
-		{"error and nothing connected", map[int]probeResult{3: {false, nil, ioErr}}, "", false, false, true},
+			map[int]probeResult{3: {true, nil, nil}, 8: {true, marantzELD, nil}}, nil, "alsa/hdmi:CARD=PCH,DEV=2", true, true, false},
+		{"connected without an ELD", map[int]probeResult{9: {true, nil, nil}}, nil, "alsa/hdmi:CARD=PCH,DEV=3", false, true, false},
+		{"error on one output", map[int]probeResult{3: {false, nil, ioErr}, 7: {true, marantzELD, nil}}, nil, "alsa/hdmi:CARD=PCH,DEV=1", true, true, false},
+		{"error and nothing connected", map[int]probeResult{3: {false, nil, ioErr}}, nil, "", false, false, true},
+		{"preferred amplifier on the second sink",
+			map[int]probeResult{3: {true, philipsELD, nil}, 7: {true, marantzELD, nil}}, []string{"Marantz"}, "alsa/hdmi:CARD=PCH,DEV=1", true, true, false},
+		{"preferred names in order",
+			map[int]probeResult{3: {true, philipsELD, nil}, 7: {true, marantzELD, nil}}, []string{"denon", " philips "}, "alsa/hdmi:CARD=PCH,DEV=0", true, true, false},
+		{"preferred sink not connected",
+			map[int]probeResult{8: {true, philipsELD, nil}}, []string{"marantz"}, "alsa/hdmi:CARD=PCH,DEV=2", true, true, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c, ok, err := chooseHDMIOutput(pchJacks, fakeProbe(tt.results))
+			c, ok, err := chooseHDMIOutput(pchJacks, fakeProbe(tt.results), tt.preferred)
 			if ok != tt.ok || (err != nil) != tt.wantErr {
 				t.Fatalf("chooseHDMIOutput() ok = %v, err = %v; want %v, error %v", ok, err, tt.ok, tt.wantErr)
 			}
@@ -256,7 +263,7 @@ func TestDetectAudioLive(t *testing.T) {
 	if os.Getenv("LAUNCHER_LIVE_AUDIO") != "1" {
 		t.Skip("set LAUNCHER_LIVE_AUDIO=1 to read the real sound cards")
 	}
-	c, ok, err := detectAudio("/sys/class/input", "/dev/snd")
+	c, ok, err := detectAudio("/sys/class/input", "/dev/snd", nil)
 	if err != nil || !ok {
 		t.Fatalf("detectAudio() = %v, %v", ok, err)
 	}
