@@ -1,9 +1,12 @@
 // Command launcher starts Jellyfin Desktop in an image without a shell.
 //
-// It waits for the compositor's Wayland socket, writes the server address
-// and the HDMI audio output into the default profile, starts a private
-// D-Bus session bus, and then replaces itself with jellyfin-desktop, so
-// that the client runs as PID 1 and gets SIGTERM directly.
+// It starts a private D-Bus session bus and runs jellyfin-desktop as its
+// child. Before every start of the client it waits for the compositor's
+// Wayland socket and writes the server address and the HDMI audio output
+// into the default profile. It stays PID 1: it forwards SIGTERM and SIGINT
+// to the client, reaps orphaned processes, and restarts the client after a
+// crash or a lost display (weston restarts on HDMI hotplug), without the
+// growing restart delay of Kubernetes. A clean exit (code 0) ends it.
 //
 // Environment:
 //
@@ -30,7 +33,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -45,26 +47,32 @@ const (
 func main() {
 	log.SetFlags(0)
 	log.SetPrefix("launcher: ")
+	s := newSupervisor()
 
+	socket := ""
 	if os.Getenv("QT_QPA_PLATFORM") == "wayland" && os.Getenv("WAYLAND_WAIT") != "0" {
-		socket, err := waylandSocket(os.Getenv("XDG_RUNTIME_DIR"), os.Getenv("WAYLAND_DISPLAY"))
-		if err != nil {
+		var err error
+		if socket, err = waylandSocket(os.Getenv("XDG_RUNTIME_DIR"), os.Getenv("WAYLAND_DISPLAY")); err != nil {
 			log.Fatal(err)
 		}
-		waitForSocket(socket, 0)
 	}
 
-	configure()
-
+	// One session bus for every run of the client.
 	if err := startBus(); err != nil {
 		log.Printf("%v, continuing without a session bus", err)
 	} else {
 		os.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+busSocket)
 	}
 
-	argv := append([]string{client}, os.Args[1:]...)
-	err := syscall.Exec(client, argv, os.Environ())
-	log.Fatalf("exec %s: %v", client, err)
+	// Before every start: wait for the compositor, which restarts on
+	// hotplug, and detect the HDMI sink again.
+	prepare := func() {
+		if socket != "" {
+			waitForSocket(socket, 0)
+		}
+		configure()
+	}
+	os.Exit(supervise(s, append([]string{client}, os.Args[1:]...), prepare))
 }
 
 // configure writes the server address and the detected audio output into
@@ -161,8 +169,8 @@ func nssFiles(uid, gid int, home string) (passwd, group string) {
 //
 // dbus-daemon refuses to start if the uid has no passwd entry, and the pod
 // can run as any uid. nss_wrapper gives dbus-daemon an entry for the
-// current uid. Only dbus-daemon gets the preload. The daemon stays a child
-// of the client after the exec.
+// current uid. Only dbus-daemon gets the preload. The daemon is a child of
+// the launcher and serves every run of the client.
 func startBus() error {
 	passwd, group := nssFiles(os.Getuid(), os.Getgid(), os.Getenv("HOME"))
 	if err := os.MkdirAll(nssDir, 0o700); err != nil {

@@ -53,7 +53,29 @@ if grep -q 'write the settings' <<<"$OUTPUT"; then
     exit 1
 fi
 
-# The client runs as PID 1 and stops on SIGTERM, well before the 10s kill.
+# Without a compositor the client fails at once, and the launcher restarts
+# it instead of exiting. SIGTERM still stops the container quickly.
+docker rm -f "$NAME" >/dev/null 2>&1 || true
+docker run -d --name "$NAME" -e QT_QPA_PLATFORM=wayland -e WAYLAND_WAIT=0 \
+    -e XDG_RUNTIME_DIR=/tmp -e WAYLAND_DISPLAY=wayland-test "$IMAGE" >/dev/null
+sleep 8
+LOGS=$(docker logs "$NAME" 2>&1)
+if [ "$(docker inspect -f '{{.State.Running}}' "$NAME")" != true ] \
+    || ! grep -q 'launcher: .*restarting in' <<<"$LOGS"; then
+    echo "$LOGS" >&2
+    echo "expected the launcher to restart the client" >&2
+    exit 1
+fi
+grep 'launcher: ' <<<"$LOGS"
+START=$(date +%s)
+docker stop -t 10 "$NAME" >/dev/null
+if [ $(( $(date +%s) - START )) -ge 9 ]; then
+    echo "SIGTERM during a restart delay did not stop the launcher" >&2
+    exit 1
+fi
+
+# The launcher forwards SIGTERM to the client, which stops well before the
+# 10s kill.
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" --shm-size=256m -e QT_QPA_PLATFORM=offscreen \
     -e WAYLAND_WAIT=0 "$IMAGE" >/dev/null
