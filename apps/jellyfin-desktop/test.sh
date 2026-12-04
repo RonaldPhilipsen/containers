@@ -1,11 +1,29 @@
 #!/usr/bin/env bash
 # Smoke test for the jellyfin-desktop image. Usage: test.sh <image>
 # There is no compositor in CI, so the checks use the offscreen Qt platform.
+# Every container gets a time limit, so a hang fails the test.
 set -euo pipefail
 IMAGE="$1"
+NAME="jellyfin-desktop-test-$$"
+trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
+
+# run <seconds> <docker run arguments...>: run a container in the foreground
+# and remove it if it is still running after <seconds>.
+run() {
+    local limit="$1"
+    shift
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    if ! timeout "$limit" docker run --name "$NAME" "$@"; then
+        echo "container failed or ran longer than ${limit}s" >&2
+        docker logs "$NAME" >&2 || true
+        return 1
+    fi
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+}
 
 # Every shared library of the binary and of the Qt Wayland plugin resolves.
-MISSING=$(docker run --rm --entrypoint sh "$IMAGE" -c '
+# shellcheck disable=SC2016 # the script runs inside the container
+MISSING=$(run 60 --entrypoint sh "$IMAGE" -c '
     for f in /usr/bin/jellyfin-desktop \
              /usr/lib/x86_64-linux-gnu/qt6/plugins/platforms/libqwayland*.so \
              /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so; do
@@ -17,28 +35,33 @@ if [ -n "$MISSING" ]; then
     exit 1
 fi
 
-# The client starts and prints its version through the entrypoint.
-OUTPUT=$(docker run --rm -e QT_QPA_PLATFORM=offscreen -e WAYLAND_WAIT=0 \
+# The client starts and prints its version through the entrypoint. The uid
+# has no passwd entry, as in a pod, so this also covers the D-Bus start.
+OUTPUT=$(run 60 -e QT_QPA_PLATFORM=offscreen -e WAYLAND_WAIT=0 \
     "$IMAGE" --version 2>&1)
 echo "$OUTPUT"
 grep -qi 'jellyfin' <<<"$OUTPUT"
+if grep -q 'continuing without a session bus' <<<"$OUTPUT"; then
+    echo "dbus-daemon did not start" >&2
+    exit 1
+fi
 
 # The client runs as PID 1 and stops on SIGTERM, well before the 10s kill.
-CID=$(docker run -d --shm-size=256m -e QT_QPA_PLATFORM=offscreen \
-    -e WAYLAND_WAIT=0 "$IMAGE")
+docker rm -f "$NAME" >/dev/null 2>&1 || true
+docker run -d --name "$NAME" --shm-size=256m -e QT_QPA_PLATFORM=offscreen \
+    -e WAYLAND_WAIT=0 "$IMAGE" >/dev/null
 sleep 10
-if [ "$(docker inspect -f '{{.State.Running}}' "$CID")" != true ]; then
-    docker logs "$CID" >&2 || true
-    docker rm -f "$CID" >/dev/null
+if [ "$(docker inspect -f '{{.State.Running}}' "$NAME")" != true ]; then
+    docker logs "$NAME" >&2 || true
     echo "expected the client to keep running" >&2
     exit 1
 fi
 START=$(date +%s)
-docker stop -t 10 "$CID" >/dev/null
+docker stop -t 10 "$NAME" >/dev/null
 ELAPSED=$(( $(date +%s) - START ))
-CODE=$(docker inspect -f '{{.State.ExitCode}}' "$CID")
-docker rm "$CID" >/dev/null
+CODE=$(docker inspect -f '{{.State.ExitCode}}' "$NAME")
 if [ "$ELAPSED" -ge 9 ] || [ "$CODE" -eq 137 ]; then
+    docker logs "$NAME" >&2 || true
     echo "SIGTERM not handled: stop took ${ELAPSED}s, exit code $CODE" >&2
     exit 1
 fi

@@ -70,7 +70,7 @@ RUN \
         qml6-module-qt-labs-platform \
         qt6-wayland libgl1-mesa-dri libegl1 \
         intel-media-va-driver mesa-va-drivers \
-        fonts-noto-core dbus ca-certificates \
+        fonts-noto-core dbus libnss-wrapper ca-certificates \
     && rm -rf /var/lib/apt/lists/* /tmp/packages.txt \
     && mkdir -m 0777 /config /cache
 COPY --from=build /out/usr/ /usr/
