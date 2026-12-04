@@ -21,7 +21,7 @@
 #   /dev/snd                            : sound card for mpv (ALSA)
 #   /dev/shm                            : a memory emptyDir, QtWebEngine
 #                                         needs more than the 64 MiB default
-FROM docker.io/library/debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS build
+FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS build
 ARG VERSION
 ENV DEBIAN_FRONTEND=noninteractive
 # Build-Depends from the upstream debian/control, plus ninja and git.
@@ -67,7 +67,7 @@ COPY launcher/ ./
 RUN go test ./...
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/launcher .
 
-FROM docker.io/library/debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS runtime
+FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 COPY --from=build /out/packages.txt /tmp/packages.txt
 # ROOTS: the linked libraries (packages.txt), the QML modules the UI imports
@@ -104,7 +104,7 @@ RUN \
     && echo "keep: $(wc -l < /keep.txt) packages, drop: $(tr '\n' ' ' < /drop.txt)"
 COPY --from=build /out/usr/ /usr/
 
-FROM docker.io/library/debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS rootfs
+FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS rootfs
 COPY --from=runtime / /rootfs/
 # Delete the files and links of every dropped package. Directories stay, so
 # shared directories and the merged-usr links are safe. The C.UTF-8 locale
