@@ -7,7 +7,9 @@ variable "APP" {
 // Upstream app: UPSTREAM_VERSION is the jellyfin-desktop release, without
 // the v prefix. CI refuses to push a tag that already exists in GHCR, so a
 // change to the image without a new release (the launcher, the packages)
-// needs a new REVISION. VERSION, the image tag, is both together.
+// needs a new REVISION. VERSION, the image tag, is both together. Never
+// reset REVISION, also not for a new upstream release: Renovate in
+// home-ops orders the tags by REVISION first.
 variable "UPSTREAM_VERSION" {
   // renovate: datasource=github-releases depName=jellyfin/jellyfin-desktop
   default = "2.1.0-pre2"

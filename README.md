@@ -43,7 +43,8 @@ image: ghcr.io/ronaldphilipsen/db-bridge:1.1.3@sha256:<digest>
 1. Change files in `apps/<app>/`.
 2. Set `VERSION` in `apps/<app>/docker-bake.hcl` to a version that is not in GHCR yet.
    Where `VERSION` is `UPSTREAM_VERSION-rREVISION` (jellyfin-desktop), raise
-   `REVISION` for a change without a new upstream release.
+   `REVISION` for a change without a new upstream release. Never lower or
+   reset `REVISION`: Renovate in home-ops orders these tags by it.
 3. Merge to `main`. The `Release` workflow builds every changed app, pushes the
    new tag, reads the digest back from the registry, checks that the image can
    be pulled without credentials, and adds a build provenance attestation.
