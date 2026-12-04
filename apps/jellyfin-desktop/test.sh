@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Smoke test for the jellyfin-desktop image. Usage: test.sh <image>
+# There is no compositor in CI, so the checks use the offscreen Qt platform.
+# Docker adds no passwd entry for the image user, as in a pod.
+# Every container gets a time limit, so a hang fails the test.
+set -euo pipefail
+IMAGE="$1"
+NAME="jellyfin-desktop-test-$$"
+trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
+
+# run <seconds> <docker run arguments...>: run a container in the foreground
+# and remove it if it is still running after <seconds>.
+run() {
+    local limit="$1"
+    shift
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    if ! timeout "$limit" docker run --name "$NAME" "$@"; then
+        echo "container failed or ran longer than ${limit}s" >&2
+        docker logs "$NAME" >&2 || true
+        return 1
+    fi
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+}
+
+# The image is FROM scratch: there is no shell. The Dockerfile already
+# checks that every library resolves.
+if docker run --rm --entrypoint /bin/sh "$IMAGE" -c true >/dev/null 2>&1; then
+    echo "expected no /bin/sh in a scratch image" >&2
+    exit 1
+fi
+
+# The client starts and prints its version through the launcher. The uid
+# has no passwd entry, as in a pod, so this also covers the D-Bus start.
+OUTPUT=$(run 60 -e QT_QPA_PLATFORM=offscreen -e WAYLAND_WAIT=0 \
+    "$IMAGE" --version 2>&1)
+echo "$OUTPUT"
+grep -qi 'jellyfin' <<<"$OUTPUT"
+if grep -q 'continuing without a session bus' <<<"$OUTPUT"; then
+    echo "dbus-daemon did not start" >&2
+    exit 1
+fi
+
+# The client runs as PID 1 and stops on SIGTERM, well before the 10s kill.
+docker rm -f "$NAME" >/dev/null 2>&1 || true
+docker run -d --name "$NAME" --shm-size=256m -e QT_QPA_PLATFORM=offscreen \
+    -e WAYLAND_WAIT=0 "$IMAGE" >/dev/null
+sleep 10
+if [ "$(docker inspect -f '{{.State.Running}}' "$NAME")" != true ]; then
+    docker logs "$NAME" >&2 || true
+    echo "expected the client to keep running" >&2
+    exit 1
+fi
+START=$(date +%s)
+docker stop -t 10 "$NAME" >/dev/null
+ELAPSED=$(( $(date +%s) - START ))
+CODE=$(docker inspect -f '{{.State.ExitCode}}' "$NAME")
+if [ "$ELAPSED" -ge 9 ] || [ "$CODE" -eq 137 ]; then
+    docker logs "$NAME" >&2 || true
+    echo "SIGTERM not handled: stop took ${ELAPSED}s, exit code $CODE" >&2
+    exit 1
+fi
+
+echo "jellyfin-desktop smoke test passed"
