@@ -1,17 +1,58 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/binary"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
 )
+
+// configureAudio finds the HDMI output for audio, makes it the ALSA default
+// in home/.asoundrc and returns the jellyfin-desktop audio settings for its
+// sink. It returns nil if there is no HDMI sink or a step fails: the
+// settings then stay as they are. preferred holds lower-case sink names.
+func configureAudio(sysInput, devSnd, home string, preferred []string) map[string]any {
+	jacks, err := listHDMIJacks(sysInput)
+	var c *audioChoice
+	if err == nil {
+		c, err = chooseHDMIOutput(jacks, alsaProbe(devSnd), preferred)
+	}
+	switch {
+	case err != nil:
+		log.Printf("audio: %v, keeping the audio settings", err)
+		return nil
+	case c == nil:
+		log.Printf("audio: no HDMI sink connected, keeping the audio settings")
+		return nil
+	}
+	if len(preferred) > 0 && !c.preferred {
+		log.Printf("audio: no connected sink matches JELLYFIN_AUDIO_SINK, using the first one")
+	}
+	if c.caps == nil {
+		log.Printf("audio: %s on %s reports no ELD, using stereo", c.name(), c.jack.pcmName())
+	} else {
+		log.Printf("audio: %s on %s, %d channels, passthrough %v",
+			c.name(), c.jack.pcmName(), c.caps.channels, c.caps.codecs)
+	}
+
+	// ALSA reads ~/.asoundrc. Without it, "default" is not the HDMI
+	// output, so the settings stay as they are.
+	rc := filepath.Join(home, ".asoundrc")
+	if err := writeFile(rc, []byte(asoundrc(c))); err != nil {
+		log.Printf("audio: %v, keeping the audio settings", err)
+		return nil
+	}
+	return audioSettings(c.caps)
+}
 
 // hdmiJack is one HDMI/DP audio output of a sound card.
 type hdmiJack struct {
@@ -21,8 +62,9 @@ type hdmiJack struct {
 	dev     int    // index in the ALSA "hdmi" device, for example 0
 }
 
-func (j hdmiJack) device() string {
-	return fmt.Sprintf("alsa/hdmi:CARD=%s,DEV=%d", j.cardID, j.dev)
+// pcmName is the ALSA name of the output, for example hdmi:CARD=PCH,DEV=0.
+func (j hdmiJack) pcmName() string {
+	return fmt.Sprintf("hdmi:CARD=%s,DEV=%d", j.cardID, j.dev)
 }
 
 var hdmiJackName = regexp.MustCompile(`HDMI/DP,pcm=(\d+)$`)
@@ -30,8 +72,11 @@ var hdmiJackName = regexp.MustCompile(`HDMI/DP,pcm=(\d+)$`)
 // listHDMIJacks finds the HDMI/DP outputs from their jack input devices in
 // sysfs (sysInput is /sys/class/input). The kernel creates one input device
 // per HDMI PCM, named "<card name> HDMI/DP,pcm=<N>", with the sound card as
-// its parent. ALSA numbers a card's HDMI devices in PCM order: on HDA
-// Intel, PCM 3, 7, 8 and 9 are hdmi DEV=0, 1, 2 and 3.
+// its parent.
+//
+// The ALSA "hdmi" device numbers a card's HDMI PCMs in PCM order (alsa-lib
+// cards/HDA-Intel.conf: DEV=0, 1, 2 and 3 are PCM 3, 7, 8 and 9), so the
+// index in the sorted list is the DEV number.
 func listHDMIJacks(sysInput string) ([]hdmiJack, error) {
 	entries, err := os.ReadDir(sysInput)
 	if err != nil {
@@ -43,177 +88,181 @@ func listHDMIJacks(sysInput string) ([]hdmiJack, error) {
 			continue
 		}
 		dev := filepath.Join(sysInput, e.Name(), "device")
-		name, err := os.ReadFile(filepath.Join(dev, "name"))
-		if err != nil {
-			continue
-		}
-		m := hdmiJackName.FindStringSubmatch(strings.TrimSpace(string(name)))
+		m := hdmiJackName.FindStringSubmatch(readAttr(filepath.Join(dev, "name")))
 		if m == nil {
 			continue
 		}
 		pcm, _ := strconv.Atoi(m[1])
-		id, err1 := os.ReadFile(filepath.Join(dev, "device", "id"))
-		num, err2 := os.ReadFile(filepath.Join(dev, "device", "number"))
-		if err1 != nil || err2 != nil {
+		id := readAttr(filepath.Join(dev, "device", "id"))
+		num, err := strconv.Atoi(readAttr(filepath.Join(dev, "device", "number")))
+		if id == "" || err != nil {
 			continue
 		}
-		n, err := strconv.Atoi(strings.TrimSpace(string(num)))
-		if err != nil {
-			continue
-		}
-		jacks = append(jacks, hdmiJack{cardID: strings.TrimSpace(string(id)), cardNum: n, pcm: pcm})
+		jacks = append(jacks, hdmiJack{cardID: id, cardNum: num, pcm: pcm})
 	}
-	sort.Slice(jacks, func(i, j int) bool {
-		if jacks[i].cardNum != jacks[j].cardNum {
-			return jacks[i].cardNum < jacks[j].cardNum
-		}
-		return jacks[i].pcm < jacks[j].pcm
+	slices.SortFunc(jacks, func(a, b hdmiJack) int {
+		return cmp.Or(cmp.Compare(a.cardNum, b.cardNum), cmp.Compare(a.pcm, b.pcm))
 	})
-	next := map[int]int{}
 	for i := range jacks {
-		jacks[i].dev = next[jacks[i].cardNum]
-		next[jacks[i].cardNum]++
+		if i > 0 && jacks[i].cardNum == jacks[i-1].cardNum {
+			jacks[i].dev = jacks[i-1].dev + 1
+		}
 	}
 	return jacks, nil
 }
 
+// readAttr returns the trimmed content of a sysfs attribute, or "".
+func readAttr(path string) string {
+	b, _ := os.ReadFile(path)
+	return strings.TrimSpace(string(b))
+}
+
 // sinkCaps is what an HDMI sink (a TV or a receiver) can play, from its ELD.
 type sinkCaps struct {
-	name     string          // monitor name, for example "marantz-AVR"
-	channels int             // most LPCM channels
-	codecs   map[string]bool // compressed formats, as jellyfin-desktop names them
+	name     string   // monitor name, for example "marantz-AVR"
+	channels int      // most LPCM channels, 0 if it lists none
+	codecs   []string // compressed formats, as jellyfin-desktop names them
 }
 
-// CEA-861 audio format codes and the jellyfin-desktop passthrough keys.
-var sadCodecs = map[byte]string{
-	2:  "ac3",
-	7:  "dts",
-	10: "eac3",
-	11: "dts-hd",
-	12: "truehd", // MLP
+// codecs maps the CEA-861 audio format codes to the passthrough keys of
+// jellyfin-desktop, in the order of its settings.
+var codecs = []struct {
+	format byte
+	key    string
+}{
+	{2, "ac3"},
+	{7, "dts"},
+	{10, "eac3"},
+	{11, "dts-hd"},
+	{12, "truehd"}, // MLP
 }
-
-// passthroughCodecs are all passthrough keys of jellyfin-desktop.
-var passthroughCodecs = []string{"ac3", "dts", "eac3", "dts-hd", "truehd"}
 
 // parseELD reads the sink's audio formats from an ELD (EDID-Like Data, the
-// audio part of the EDID, as the HDA codec reports it). It reports false
-// for an empty ELD, which means no sink, or a sink without audio.
+// audio part of the EDID, as the HDA codec reports it). It returns nil for
+// an empty ELD, which means no sink, or a sink without audio.
 //
 // Layout: a 4-byte header with the baseline length in dwords at byte 2,
 // then the baseline block: byte 4 bits 0-4 the monitor name length, byte 5
 // bits 4-7 the number of short audio descriptors (SADs), the monitor name
 // at byte 20 and then the SADs, 3 bytes each. SAD byte 0 has the format
 // code in bits 3-6 and the channel count minus one in bits 0-2.
-func parseELD(eld []byte) (sinkCaps, bool) {
+func parseELD(eld []byte) *sinkCaps {
 	if len(eld) < 20 || eld[2] == 0 {
-		return sinkCaps{}, false
+		return nil
 	}
+	eld = eld[:min(len(eld), 4+4*int(eld[2]))]
 	mnl := int(eld[4] & 0x1f)
-	sads := int(eld[5] >> 4)
 	if 20+mnl > len(eld) {
-		return sinkCaps{}, false
+		return nil
 	}
-	caps := sinkCaps{
-		name:   strings.TrimRight(string(eld[20:20+mnl]), "\x00"),
-		codecs: map[string]bool{},
-	}
-	for i := 0; i < sads; i++ {
+	caps := &sinkCaps{name: strings.TrimRight(string(eld[20:20+mnl]), "\x00")}
+	formats := map[byte]bool{}
+	for i := range int(eld[5] >> 4) {
 		off := 20 + mnl + 3*i
 		if off+3 > len(eld) {
 			break
 		}
 		format := (eld[off] >> 3) & 0x0f
-		channels := int(eld[off]&0x07) + 1
-		if format == 1 && channels > caps.channels {
-			caps.channels = channels
-		}
-		if codec, ok := sadCodecs[format]; ok {
-			caps.codecs[codec] = true
+		formats[format] = true
+		if format == 1 { // LPCM
+			caps.channels = max(caps.channels, int(eld[off]&0x07)+1)
 		}
 	}
-	if caps.channels == 0 {
-		caps.channels = 2 // every HDMI audio sink plays stereo LPCM
+	for _, c := range codecs {
+		if formats[c.format] {
+			caps.codecs = append(caps.codecs, c.key)
+		}
 	}
-	return caps, true
+	return caps
 }
-
-// probe tells whether something is connected to the jack, and returns the
-// sink's ELD.
-type probe func(hdmiJack) (connected bool, eld []byte, err error)
 
 // audioChoice is the output to use and the sink on it.
 type audioChoice struct {
-	jack hdmiJack
-	caps sinkCaps
-	eld  bool // caps come from the ELD
+	jack      hdmiJack
+	caps      *sinkCaps // nil: connected, but no ELD
+	preferred bool      // the sink matches a preferred name
 }
 
-// chooseHDMIOutput picks the HDMI output for audio. With preferred sink
-// names, it returns the first output whose sink name contains one of them
-// (case ignored), in the order of the list. Otherwise, or if no sink
-// matches, it returns the first output whose sink reports audio in its ELD.
-// If no sink does, it returns the first connected output, with stereo only.
-// It reports false if nothing is connected.
-func chooseHDMIOutput(jacks []hdmiJack, p probe, preferred []string) (audioChoice, bool, error) {
+// name is the sink's name, or the output's if the sink has none.
+func (c *audioChoice) name() string {
+	if c.caps != nil && c.caps.name != "" {
+		return c.caps.name
+	}
+	return "HDMI " + strconv.Itoa(c.jack.dev)
+}
+
+// probe tells whether something is connected to the jack, and returns the
+// raw ELD control of its PCM (nil if there is none).
+type probe func(hdmiJack) (connected bool, eld []byte, err error)
+
+// chooseHDMIOutput picks the HDMI output for audio:
+//  1. the first sink whose name contains a preferred name (lower case), in
+//     the order of the list
+//  2. else the first sink that reports audio in its ELD
+//  3. else the first connected output, without caps
+//
+// It returns nil if nothing is connected. A probe error counts only if no
+// output is found.
+func chooseHDMIOutput(jacks []hdmiJack, p probe, preferred []string) (*audioChoice, error) {
 	var firstErr error
-	var sinks []audioChoice
-	var fallback *audioChoice
+	var sinks []*audioChoice
+	var connected *audioChoice
 	for _, j := range jacks {
-		connected, eld, err := p(j)
+		ok, eld, err := p(j)
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+			firstErr = cmp.Or(firstErr, err)
 			continue
 		}
-		if caps, ok := parseELD(eld); ok {
-			sinks = append(sinks, audioChoice{jack: j, caps: caps, eld: true})
-		} else if connected && fallback == nil {
-			fallback = &audioChoice{jack: j, caps: sinkCaps{channels: 2, codecs: map[string]bool{}}}
+		if caps := parseELD(eld); caps != nil {
+			sinks = append(sinks, &audioChoice{jack: j, caps: caps})
+			if len(preferred) == 0 {
+				break
+			}
+		} else if ok && connected == nil {
+			connected = &audioChoice{jack: j}
 		}
 	}
 	for _, want := range preferred {
-		want = strings.ToLower(strings.TrimSpace(want))
-		if want == "" {
-			continue
-		}
 		for _, c := range sinks {
 			if strings.Contains(strings.ToLower(c.caps.name), want) {
-				return c, true, nil
+				c.preferred = true
+				return c, nil
 			}
 		}
 	}
-	if len(sinks) > 0 {
-		return sinks[0], true, nil
+	switch {
+	case len(sinks) > 0:
+		return sinks[0], nil
+	case connected != nil:
+		return connected, nil
 	}
-	if fallback != nil {
-		return *fallback, true, nil
-	}
-	return audioChoice{}, false, firstErr
+	return nil, firstErr
 }
 
-// audioSettings returns the jellyfin-desktop audio settings for the choice:
-// the "auto" device (ALSA default, which asoundrc points at the output),
-// the most PCM channels the sink takes, and passthrough of every compressed
-// format the sink decodes.
-func audioSettings(c audioChoice) map[string]any {
-	s := map[string]any{"device": "auto"}
+// audioSettings returns the jellyfin-desktop audio settings for a sink
+// (nil caps: stereo, no passthrough). The device is "auto", which is ALSA
+// default, and asoundrc points that at the chosen output.
+func audioSettings(caps *sinkCaps) map[string]any {
+	if caps == nil {
+		caps = &sinkCaps{}
+	}
+	s := map[string]any{"device": "auto", "devicetype": "basic"}
+	// Not "auto": the client also sends this setting to the server as
+	// MaxAudioChannels (2 for "2.0", 6 for anything else), so "auto" would
+	// make the server transcode to 5.1 for a stereo sink.
 	switch {
-	case c.caps.channels >= 8:
+	case caps.channels >= 8:
 		s["channels"] = "7.1,5.1,2.0"
-	case c.caps.channels >= 6:
+	case caps.channels >= 6:
 		s["channels"] = "5.1,2.0"
 	default:
 		s["channels"] = "2.0"
 	}
-	s["devicetype"] = "basic"
-	for _, codec := range passthroughCodecs {
-		on := c.caps.codecs[codec]
-		if on {
-			s["devicetype"] = "hdmi"
-		}
-		s["passthrough."+codec] = on
+	if len(caps.codecs) > 0 {
+		s["devicetype"] = "hdmi"
+	}
+	for _, c := range codecs {
+		s["passthrough."+c.key] = slices.Contains(caps.codecs, c.key)
 	}
 	return s
 }
@@ -222,17 +271,13 @@ func audioSettings(c audioChoice) map[string]any {
 // HDMI output, with the sink's name as its description. For passthrough,
 // mpv opens "default:AES0=...,AES3=...": the AES (IEC 958 channel status)
 // arguments go on to the hdmi device. The defaults are those of hdmi.conf.
-func asoundrc(c audioChoice) string {
-	name := c.caps.name
-	if name == "" {
-		name = "HDMI " + strconv.Itoa(c.jack.dev)
-	}
+func asoundrc(c *audioChoice) string {
 	desc := strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || r == '"' || r == '\\' {
 			return -1
 		}
 		return r
-	}, name) + " (HDMI)"
+	}, c.name())
 	return fmt.Sprintf(`# Written by the jellyfin-desktop launcher at every start.
 pcm.!default {
 	@args [ AES0 AES1 AES2 AES3 ]
@@ -243,14 +288,14 @@ pcm.!default {
 	type empty
 	slave.pcm {
 		@func concat
-		strings [ "hdmi:CARD=%s,DEV=%d,AES0=" $AES0 ",AES1=" $AES1 ",AES2=" $AES2 ",AES3=" $AES3 ]
+		strings [ "%s,AES0=" $AES0 ",AES1=" $AES1 ",AES2=" $AES2 ",AES3=" $AES3 ]
 	}
 	hint {
 		show on
-		description "%s"
+		description "%s (HDMI)"
 	}
 }
-`, c.jack.cardID, c.jack.dev, desc)
+`, c.jack.pcmName(), desc)
 }
 
 // ALSA control ABI (include/uapi/sound/asound.h), 64-bit layout.
@@ -281,13 +326,18 @@ type ctlElemValue struct {
 // sndrvCtlIoctlElemRead is _IOWR('U', 0x12, struct snd_ctl_elem_value).
 var sndrvCtlIoctlElemRead = uintptr(3<<30 | uint32(unsafe.Sizeof(ctlElemValue{}))<<16 | 'U'<<8 | 0x12)
 
-// readControl reads an ALSA control of the card into v.
-func readControl(f *os.File, v *ctlElemValue) error {
+// readControl reads the control with the given interface, device and name
+// from an open card control device.
+func readControl(f *os.File, iface int32, device int, name string) (*ctlElemValue, error) {
+	v := &ctlElemValue{}
+	v.id.iface = iface
+	v.id.device = uint32(device)
+	copy(v.id.name[:], name)
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), sndrvCtlIoctlElemRead, uintptr(unsafe.Pointer(v)))
 	if errno != 0 {
-		return errno
+		return nil, fmt.Errorf("read %q: %w", name, errno)
 	}
-	return nil
+	return v, nil
 }
 
 // alsaProbe reads the jack control "HDMI/DP,pcm=<N> Jack" and the ELD
@@ -301,27 +351,15 @@ func alsaProbe(devSnd string) probe {
 			return false, nil, err
 		}
 		defer f.Close()
-
-		var jack ctlElemValue
-		jack.id.iface = ctlElemIfaceCard
-		copy(jack.id.name[:], fmt.Sprintf("HDMI/DP,pcm=%d Jack", j.pcm))
-		if err := readControl(f, &jack); err != nil {
-			return false, nil, fmt.Errorf("read the jack of pcm %d: %w", j.pcm, err)
+		jack, err := readControl(f, ctlElemIfaceCard, 0, fmt.Sprintf("HDMI/DP,pcm=%d Jack", j.pcm))
+		if err != nil {
+			return false, nil, err
 		}
 		connected := binary.NativeEndian.Uint64(jack.value[:8]) != 0
-
-		var eld ctlElemValue
-		eld.id.iface = ctlElemIfacePCM
-		eld.id.device = uint32(j.pcm)
-		copy(eld.id.name[:], "ELD")
-		if err := readControl(f, &eld); err != nil {
-			// No ELD control: use the jack only.
-			return connected, nil, nil
+		eld, err := readControl(f, ctlElemIfacePCM, j.pcm, "ELD")
+		if err != nil {
+			return connected, nil, nil // no ELD control: the jack only
 		}
-		size := 4 + 4*int(eld.value[2])
-		if eld.value[2] == 0 || size > len(eld.value) {
-			return connected, nil, nil
-		}
-		return connected, append([]byte(nil), eld.value[:size]...), nil
+		return connected, bytes.Clone(eld.value[:]), nil
 	}
 }

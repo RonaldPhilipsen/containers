@@ -29,7 +29,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -77,21 +76,9 @@ func configure() {
 		log.Printf("server: %s", url)
 	}
 	if os.Getenv("JELLYFIN_AUDIO") == "hdmi" {
-		var preferred []string
-		if v := os.Getenv("JELLYFIN_AUDIO_SINK"); v != "" {
-			preferred = strings.Split(v, ",")
-		}
-		if c, ok, err := detectAudio("/sys/class/input", "/dev/snd", preferred); err != nil {
-			log.Printf("audio: %v, keeping the audio settings", err)
-		} else if ok {
-			// ALSA reads ~/.asoundrc. Without it, "default" is not
-			// the HDMI output, so the settings stay as they are.
-			rc := filepath.Join(os.Getenv("HOME"), ".asoundrc")
-			if err := writeFile(rc, []byte(asoundrc(c))); err != nil {
-				log.Printf("audio: write %s: %v, keeping the audio settings", rc, err)
-			} else {
-				values["audio"] = audioSettings(c)
-			}
+		preferred := sinkNames(os.Getenv("JELLYFIN_AUDIO_SINK"))
+		if s := configureAudio("/sys/class/input", "/dev/snd", os.Getenv("HOME"), preferred); s != nil {
+			values["audio"] = s
 		}
 	}
 	if len(values) == 0 {
@@ -106,55 +93,16 @@ func configure() {
 	}
 }
 
-// detectAudio finds the HDMI output with a sink connected now. It reports
-// false if there is none.
-func detectAudio(sysInput, devSnd string, preferred []string) (audioChoice, bool, error) {
-	jacks, err := listHDMIJacks(sysInput)
-	if err != nil {
-		return audioChoice{}, false, err
-	}
-	if len(jacks) == 0 {
-		return audioChoice{}, false, fmt.Errorf("no HDMI audio outputs")
-	}
-	c, ok, err := chooseHDMIOutput(jacks, alsaProbe(devSnd), preferred)
-	if !ok {
-		if err != nil {
-			return audioChoice{}, false, err
-		}
-		log.Printf("audio: no HDMI sink connected, keeping the audio settings")
-		return audioChoice{}, false, nil
-	}
-	if len(preferred) > 0 && !matchesAny(c.caps.name, preferred) {
-		log.Printf("audio: no connected sink matches JELLYFIN_AUDIO_SINK=%s, using the first one", strings.Join(preferred, ","))
-	}
-	if c.eld {
-		log.Printf("audio: %s on %s (pcm %d), %d channels, passthrough %v",
-			c.caps.name, c.jack.device(), c.jack.pcm, c.caps.channels, sortedKeys(c.caps.codecs))
-	} else {
-		log.Printf("audio: %s (pcm %d) is connected but reports no ELD, using stereo",
-			c.jack.device(), c.jack.pcm)
-	}
-	return c, true, nil
-}
-
-// matchesAny reports whether name contains one of the names, case ignored.
-func matchesAny(name string, names []string) bool {
-	for _, n := range names {
-		n = strings.ToLower(strings.TrimSpace(n))
-		if n != "" && strings.Contains(strings.ToLower(name), n) {
-			return true
+// sinkNames splits a comma-separated list of sink names into lower-case
+// names, without spaces and empty names.
+func sinkNames(list string) []string {
+	var names []string
+	for n := range strings.SplitSeq(list, ",") {
+		if n = strings.ToLower(strings.TrimSpace(n)); n != "" {
+			names = append(names, n)
 		}
 	}
-	return false
-}
-
-func sortedKeys(m map[string]bool) []string {
-	var keys []string
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
+	return names
 }
 
 // dataDir is where jellyfin-desktop keeps its profiles.

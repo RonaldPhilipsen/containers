@@ -20,48 +20,42 @@ func readJSON(t *testing.T, path string) map[string]any {
 	return v
 }
 
-func TestProfileSettingsPathNew(t *testing.T) {
-	dir := t.TempDir()
-	path, err := profileSettingsPath(dir)
-	if err != nil {
-		t.Fatal(err)
+func TestProfileSettingsPath(t *testing.T) {
+	tests := []struct {
+		name     string
+		profiles string // profiles.json, "" for none
+		existing string // profile directory that exists, "" for none
+		wantID   string
+	}{
+		{"no profiles", "", "", "kiosk"},
+		{"default profile", `{"defaultProfile": "a1b2"}`, "a1b2", "a1b2"},
+		{"default profile is gone", `{"defaultProfile": "gone"}`, "", "kiosk"},
 	}
-	if want := filepath.Join(dir, "profiles", "kiosk", "jellyfin-desktop.conf"); path != want {
-		t.Errorf("path = %s; want %s", path, want)
-	}
-	if got := readJSON(t, filepath.Join(dir, "profiles.json"))["defaultProfile"]; got != "kiosk" {
-		t.Errorf("defaultProfile = %v; want kiosk", got)
-	}
-	if got := readJSON(t, filepath.Join(dir, "profiles", "kiosk", "profile.json"))["name"]; got != "Kiosk" {
-		t.Errorf("profile name = %v; want Kiosk", got)
-	}
-}
-
-func TestProfileSettingsPathExisting(t *testing.T) {
-	dir := t.TempDir()
-	writeTestFile(t, filepath.Join(dir, "profiles.json"), `{"defaultProfile": "a1b2"}`)
-	writeTestFile(t, filepath.Join(dir, "profiles", "a1b2", "profile.json"), `{"name": "Living room"}`)
-	path, err := profileSettingsPath(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := filepath.Join(dir, "profiles", "a1b2", "jellyfin-desktop.conf"); path != want {
-		t.Errorf("path = %s; want %s", path, want)
-	}
-	if got := readJSON(t, filepath.Join(dir, "profiles.json"))["defaultProfile"]; got != "a1b2" {
-		t.Errorf("defaultProfile = %v; want a1b2", got)
-	}
-}
-
-func TestProfileSettingsPathMissingProfile(t *testing.T) {
-	dir := t.TempDir()
-	writeTestFile(t, filepath.Join(dir, "profiles.json"), `{"defaultProfile": "gone"}`)
-	path, err := profileSettingsPath(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := filepath.Join(dir, "profiles", "kiosk", "jellyfin-desktop.conf"); path != want {
-		t.Errorf("path = %s; want %s", path, want)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tt.profiles != "" {
+				writeTestFile(t, filepath.Join(dir, "profiles.json"), tt.profiles)
+			}
+			if tt.existing != "" {
+				writeTestFile(t, filepath.Join(dir, "profiles", tt.existing, "profile.json"), `{"name": "Living room"}`)
+			}
+			path, err := profileSettingsPath(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := filepath.Join(dir, "profiles", tt.wantID, "jellyfin-desktop.conf"); path != want {
+				t.Errorf("path = %s; want %s", path, want)
+			}
+			if got := readJSON(t, filepath.Join(dir, "profiles.json"))["defaultProfile"]; got != tt.wantID {
+				t.Errorf("defaultProfile = %v; want %s", got, tt.wantID)
+			}
+			if tt.wantID == "kiosk" {
+				if got := readJSON(t, filepath.Join(dir, "profiles", "kiosk", "profile.json"))["name"]; got != "Kiosk" {
+					t.Errorf("profile name = %v; want Kiosk", got)
+				}
+			}
+		})
 	}
 }
 

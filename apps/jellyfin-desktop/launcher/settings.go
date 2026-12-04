@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 )
@@ -50,12 +51,14 @@ func profileSettingsPath(dataDir string) (string, error) {
 // A missing file gets the version of jellyfin-desktop 2.1.
 func setSettings(path string, values map[string]map[string]any) error {
 	doc := map[string]any{}
-	if b, err := os.ReadFile(path); err == nil && len(b) > 0 {
+	b, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if len(b) > 0 {
 		if err := json.Unmarshal(b, &doc); err != nil {
 			return fmt.Errorf("parse %s: %w", path, err)
 		}
-	} else if err != nil && !os.IsNotExist(err) {
-		return err
 	}
 	if _, ok := doc["version"]; !ok {
 		doc["version"] = settingsVersion
@@ -71,9 +74,7 @@ func setSettings(path string, values map[string]map[string]any) error {
 			sec = map[string]any{}
 			sections[section] = sec
 		}
-		for k, v := range kv {
-			sec[k] = v
-		}
+		maps.Copy(sec, kv)
 	}
 	return writeJSON(path, doc)
 }
