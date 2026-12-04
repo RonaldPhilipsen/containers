@@ -17,7 +17,7 @@ variable "UPSTREAM_VERSION" {
 }
 
 variable "PG_MAJOR" {
-  default = "18"
+  default = "19"
 }
 
 variable "DEBIAN" {
