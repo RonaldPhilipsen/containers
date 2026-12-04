@@ -1,8 +1,9 @@
 // Command launcher starts Jellyfin Desktop in an image without a shell.
 //
 // It starts a private D-Bus session bus and runs jellyfin-desktop as its
-// child. Before every start of the client it waits for the compositor's
-// Wayland socket and writes the server address and the HDMI audio output
+// child. Before every start of the client it waits for a connected display
+// (a DRM connector with a TV or receiver on) and the compositor's Wayland
+// socket, and writes the server address and the HDMI audio output
 // into the default profile. It stays PID 1: it forwards SIGTERM and SIGINT
 // to the client, reaps orphaned processes, and restarts the client after a
 // crash or a lost display (weston restarts on HDMI hotplug), without the
@@ -10,8 +11,9 @@
 //
 // Environment:
 //
-//	QT_QPA_PLATFORM      if "wayland", wait for the Wayland socket
-//	WAYLAND_WAIT         "0" skips the wait (the smoke test uses it)
+//	QT_QPA_PLATFORM      if "wayland", wait for a display and the Wayland
+//	                     socket
+//	WAYLAND_WAIT         "0" skips both waits (the smoke test uses it)
 //	XDG_RUNTIME_DIR      directory of the Wayland socket
 //	WAYLAND_DISPLAY      socket name or absolute path (default wayland-0)
 //	HOME                 home directory written to the passwd entry
@@ -75,11 +77,16 @@ func main() {
 		os.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+busSocket)
 	}
 
-	// Before every start: wait for the compositor, which restarts on
-	// hotplug, and detect the HDMI sink again.
+	// Before every start: wait for a display and for the compositor, which
+	// restarts on hotplug, and detect the HDMI sink again.
 	prepare := func(ctx context.Context) {
 		if socket != "" {
-			_, span := tracer.Start(ctx, "wayland.wait")
+			_, span := tracer.Start(ctx, "display.wait")
+			if since := waitForDisplay(); !since.IsZero() {
+				waitForNewSocket(socket, since, socketRestart)
+			}
+			span.End()
+			_, span = tracer.Start(ctx, "wayland.wait")
 			waitForSocket(socket, 0)
 			span.End()
 		}
