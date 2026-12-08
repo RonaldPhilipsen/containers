@@ -10,6 +10,7 @@ scaled down for a personal repository.
 
 | App | Image | Description |
 | --- | ----- | ----------- |
+| [actions-runner](apps/actions-runner) | `ghcr.io/ronaldphilipsen/actions-runner` | [GitHub's runner image](https://github.com/actions/runner) for Actions Runner Controller plus common tools (`envsubst`, `gh`, `yq`, `jo`, moreutils). Based on the [home-operations image](https://github.com/home-operations/containers/tree/main/apps/actions-runner) |
 | [db-bridge](apps/db-bridge) | `ghcr.io/ronaldphilipsen/db-bridge` | spiffe-helper (SPIFFE SVID fetch and rotation) plus a small Go mTLS Postgres bridge, on `scratch` (no shell, and db-bridge is PID 1 and supervises spiffe-helper) |
 | [jellyfin-desktop](apps/jellyfin-desktop) | `ghcr.io/ronaldphilipsen/jellyfin-desktop` | [Jellyfin Desktop](https://github.com/jellyfin/jellyfin-desktop) built from source on Debian trixie and pruned onto `scratch` (no shell, a Go launcher is PID 1, supervises the client, sets the server and the HDMI audio output, and sends OpenTelemetry metrics and traces), as a Wayland client for a kiosk compositor (weston kiosk-shell) |
 | [vchord](apps/vchord) | `ghcr.io/ronaldphilipsen/vchord` | [VectorChord](https://github.com/pgsty/vchord) from the pgsty fork as a CloudNativePG image-volume extension (`lib/`, `share/extension/`, `licenses/` on `scratch`). The tag is `<vchord>-<PostgreSQL major>-<Debian release>`, for example `1.5.0-18-trixie`. Use it with `ghcr.io/cloudnative-pg/pgvector` for the same major and release |
