@@ -4,20 +4,16 @@ variable "APP" {
   default = "actions-runner"
 }
 
-// UPSTREAM_VERSION is the tag of the base image, and also the tag of this
-// image. CI refuses to push a tag that already exists in GHCR, so a change to
-// the packages is released with the next upstream version.
-variable "UPSTREAM_VERSION" {
-  // renovate: datasource=docker depName=ghcr.io/home-operations/actions-runner
+// VERSION is the tag of GitHub's runner image, and also the tag of this image.
+// CI refuses to push a tag that already exists in GHCR, so a change to the
+// packages is released with the next runner version.
+variable "VERSION" {
+  // renovate: datasource=docker depName=ghcr.io/actions/actions-runner
   default = "2.338.2"
 }
 
-variable "VERSION" {
-  default = "${UPSTREAM_VERSION}"
-}
-
 variable "SOURCE" {
-  default = "https://github.com/home-operations/containers"
+  default = "https://github.com/actions/runner"
 }
 
 group "default" {
@@ -27,12 +23,11 @@ group "default" {
 target "image" {
   inherits = ["docker-metadata-action"]
   args = {
-    VERSION          = "${VERSION}"
-    UPSTREAM_VERSION = "${UPSTREAM_VERSION}"
+    VERSION = "${VERSION}"
   }
   labels = {
     "org.opencontainers.image.source" = "https://github.com/RonaldPhilipsen/containers"
-    "org.opencontainers.image.description" = "home-operations actions-runner with envsubst"
+    "org.opencontainers.image.description" = "GitHub Actions runner with common tools"
   }
 }
 
