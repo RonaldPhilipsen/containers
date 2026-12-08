@@ -18,7 +18,7 @@
 #   spiffe   : csi driver csi.spiffe.io -> /run/spiffe (agent socket)
 #   svid     : emptyDir                 -> /spiffe    (svid.crt/svid.key/bundle.crt)
 #   cnpg-ca  : secret (server CA)       -> /cnpg-ca   (ca.crt)
-FROM docker.io/library/golang:1.27-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+FROM docker.io/library/golang:1.27-alpine@sha256:d2a2953d97dbb8118f3cb2bb1e6984f85449b4439aca1be3a0882f2df21af8c3 AS build
 WORKDIR /src
 COPY bridge/ ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/db-bridge .
