@@ -7,10 +7,11 @@ variable "APP" {
 // Upstream extension: UPSTREAM_VERSION is the pgsty/vchord release. The
 // image holds the build for one PostgreSQL major on one Debian release, as
 // CloudNativePG's own extension images do (pgvector:0.8.7-18-trixie).
-// VERSION, the image tag, is all three, so Renovate in home-ops keeps the
-// suffix and only offers newer vchord releases for the same major. For a
-// new PostgreSQL major, change PG_MAJOR: that releases a new tag next to
-// the old one, which the CloudNativePG major upgrade still needs.
+// VERSION, the image tag, is UPSTREAM_VERSION.BUILD-PG_MAJOR-DEBIAN, so
+// Renovate in home-ops keeps the suffix and only offers newer vchord
+// releases for the same major. For a new PostgreSQL major, change PG_MAJOR:
+// that releases a new tag next to the old one, which the CloudNativePG major
+// upgrade still needs. Never reset BUILD.
 variable "UPSTREAM_VERSION" {
   // renovate: datasource=github-releases depName=pgsty/vchord
   default = "1.5.0"
@@ -24,8 +25,12 @@ variable "DEBIAN" {
   default = "trixie"
 }
 
+variable "BUILD" {
+  default = "1"
+}
+
 variable "VERSION" {
-  default = "${UPSTREAM_VERSION}-${PG_MAJOR}-${DEBIAN}"
+  default = "${UPSTREAM_VERSION}.${BUILD}-${PG_MAJOR}-${DEBIAN}"
 }
 
 variable "SOURCE" {
