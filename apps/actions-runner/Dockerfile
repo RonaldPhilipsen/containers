@@ -27,6 +27,7 @@ RUN \
         gettext-base \
         gh \
         jo \
+        libatomic1 \
         moreutils \
         wget \
         zstd \
