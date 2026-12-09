@@ -7,10 +7,10 @@
 # Based on apps/actions-runner in https://github.com/home-operations/containers
 # (Apache-2.0). Changes: gettext-base (envsubst, for sigstore/cosign-installer), yq
 # from its own image with a pinned digest, no Homebrew and gcc, amd64 only.
-ARG VERSION
+ARG RUNNER_VERSION
 FROM docker.io/mikefarah/yq:4.54.3@sha256:7834187596ad56fd5a81436114e0b0b9dd54c91bb43946d1f7145b2be5f9c3d2 AS yq
 
-FROM ghcr.io/actions/actions-runner:${VERSION}
+FROM ghcr.io/actions/actions-runner:${RUNNER_VERSION}
 
 USER root
 
@@ -27,6 +27,7 @@ RUN \
         gettext-base \
         gh \
         jo \
+        libatomic1 \
         moreutils \
         wget \
         zstd \
