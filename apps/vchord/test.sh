@@ -6,11 +6,13 @@
 set -euo pipefail
 IMAGE="$1"
 
-# The tag is <vchord>-<PostgreSQL major>-<Debian release>, for example
-# 1.5.0-18-trixie. It selects the matching PostgreSQL and pgvector images.
+# The tag is <vchord>.<build>-<PostgreSQL major>-<Debian release>, for example
+# 1.5.0.1-18-trixie. It selects the matching PostgreSQL and pgvector images.
+# The extension reports <vchord> without the build number.
 TAG=$(docker image inspect "$IMAGE" --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')
-IFS=- read -r VCHORD PG_MAJOR DEBIAN <<<"$TAG"
-[[ -n "$VCHORD" && -n "$PG_MAJOR" && -n "$DEBIAN" ]] || { echo "cannot parse version label '$TAG'" >&2; exit 1; }
+IFS=- read -r VCHORD_BUILD PG_MAJOR DEBIAN <<<"$TAG"
+[[ -n "$VCHORD_BUILD" && -n "$PG_MAJOR" && -n "$DEBIAN" ]] || { echo "cannot parse version label '$TAG'" >&2; exit 1; }
+VCHORD="${VCHORD_BUILD%.*}"
 PGVECTOR_VERSION="0.8.7"
 POSTGRES="ghcr.io/cloudnative-pg/postgresql:${PG_MAJOR}-minimal-${DEBIAN}"
 PGVECTOR="ghcr.io/cloudnative-pg/pgvector:${PGVECTOR_VERSION}-${PG_MAJOR}-${DEBIAN}"
