@@ -79,7 +79,7 @@ RUN \
     && cat /out/packages.txt
 
 
-FROM docker.io/library/golang:1.27@sha256:7e640138cb2c2135ae4b584f492baf015bcb1430e1442a115ea4cb88fa6e6e43 AS launcher
+FROM docker.io/library/golang:1.27@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS launcher
 ARG VERSION=devel
 WORKDIR /src
 COPY launcher/go.mod launcher/go.sum ./
