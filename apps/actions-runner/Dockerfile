@@ -8,7 +8,7 @@
 # (Apache-2.0). Changes: gettext-base (envsubst, for sigstore/cosign-installer), yq
 # from its own image with a pinned digest, no Homebrew and gcc, amd64 only.
 ARG RUNNER_VERSION
-FROM docker.io/mikefarah/yq:4.54.3@sha256:7834187596ad56fd5a81436114e0b0b9dd54c91bb43946d1f7145b2be5f9c3d2 AS yq
+FROM docker.io/mikefarah/yq:4.55.1@sha256:fa87b3ad7c976c0bed64906caf15d7038da29b47d70259a613aa7694de6dc71b AS yq
 
 FROM ghcr.io/actions/actions-runner:${RUNNER_VERSION}
 
