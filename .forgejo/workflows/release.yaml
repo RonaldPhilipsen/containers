@@ -1,4 +1,6 @@
 ---
+# Forgejo runs this workflow. The push mirror of the repository copies the
+# branches and the tags to GitHub, where GitHub Actions is off.
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 name: Release
 
@@ -25,15 +27,10 @@ on:
         required: false
         default: false
 
-permissions:
-  contents: read
-
 jobs:
   changed:
     name: Get Changed Apps
     runs-on: ubuntu-26.04
-    permissions:
-      contents: read
     outputs:
       apps: ${{ steps.apps.outputs.apps }}
     steps:
@@ -68,16 +65,13 @@ jobs:
     name: Build ${{ matrix.app }}
     needs:
       - changed
-    uses: $/.github/workflows/app-builder.yaml
-    permissions:
-      artifact-metadata: write
-      attestations: write
-      contents: read
-      id-token: write
-      packages: write
+    uses: ./.forgejo/workflows/app-builder.yaml
+    secrets: inherit
     strategy:
       matrix:
-        app: ${{ fromJSON(needs.changed.outputs.apps) }}
+        # Forgejo deletes a job with an empty matrix, and the jobs that need it stay
+        # blocked. With the placeholder, the "if" above skips the job instead.
+        app: ${{ fromJSON(needs.changed.outputs.apps == '[]' && '["none"]' || needs.changed.outputs.apps) }}
       fail-fast: false
     with:
       app: ${{ matrix.app }}
@@ -90,7 +84,6 @@ jobs:
     needs:
       - build
     runs-on: ubuntu-26.04
-    permissions: {}
     steps:
       - name: Any jobs failed?
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}

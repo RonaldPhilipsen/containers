@@ -1,8 +1,12 @@
 ---
+# Forgejo runs this workflow. The push mirror of the repository copies the
+# branches and the tags to GitHub, where GitHub Actions is off.
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 name: App Builder
 
 on:
+  # The caller passes the secret GHCR_TOKEN, a GitHub token (classic) with
+  # write:packages. Forgejo does not support a list of secrets here.
   workflow_call:
     inputs:
       app:
@@ -23,22 +27,14 @@ concurrency:
   group: ${{ inputs.release && format('app-builder-{0}', inputs.app) || format('app-builder-{0}-{1}', inputs.app, github.run_id) }}
   cancel-in-progress: false
 
-permissions:
-  contents: read
-
 jobs:
   build:
     name: Build
-    runs-on: ubuntu-26.04
-    permissions:
-      artifact-metadata: write
-      attestations: write
-      contents: read
-      id-token: write
-      packages: write
+    runs-on: docker
     env:
       APP: ${{ inputs.app }}
-      REPO_OWNER: ${{ github.repository_owner }}
+      # The owner on GHCR, not on Forgejo
+      REPO_OWNER: ronaldphilipsen
     outputs:
       published: ${{ steps.published.outputs.published }}
       tag: ${{ steps.app-options.outputs.version }}
@@ -52,8 +48,7 @@ jobs:
       - name: Image Name
         id: image
         run: |
-          # GHCR refs must be lowercase; the owner login is not.
-          echo "name=ghcr.io/${REPO_OWNER,,}/${APP}" >> "$GITHUB_OUTPUT"
+          echo "name=ghcr.io/${REPO_OWNER}/${APP}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -66,7 +61,7 @@ jobs:
               mirrors = ["mirror.gcr.io"]
 
       - name: Get App Options
-        uses: $/.github/actions/app-options
+        uses: ./.forgejo/actions/app-options
         id: app-options
         with:
           app: ${{ inputs.app }}
@@ -74,12 +69,12 @@ jobs:
       # Never overwrite a tag: if VERSION is already in GHCR, build and test only.
       - name: Check Existing Tag
         if: ${{ inputs.release }}
-        uses: $/.github/actions/tag-exists
+        uses: ./.forgejo/actions/tag-exists
         id: tag-check
         with:
           image: ${{ steps.image.outputs.name }}
           tag: ${{ steps.app-options.outputs.version }}
-          token: ${{ github.token }}
+          token: ${{ secrets.GHCR_TOKEN }}
 
       - name: Decide Release
         id: decide
@@ -145,18 +140,18 @@ jobs:
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
+          username: ${{ env.REPO_OWNER }}
+          password: ${{ secrets.GHCR_TOKEN }}
 
       # Re-check right before the push to close the race with other publishers.
       - name: Re-check Existing Tag
         if: ${{ steps.decide.outputs.push == 'true' }}
-        uses: $/.github/actions/tag-exists
+        uses: ./.forgejo/actions/tag-exists
         id: tag-recheck
         with:
           image: ${{ steps.image.outputs.name }}
           tag: ${{ steps.app-options.outputs.version }}
-          token: ${{ github.token }}
+          token: ${{ secrets.GHCR_TOKEN }}
 
       - name: Abort If Tag Appeared
         if: ${{ steps.decide.outputs.push == 'true' && steps.tag-recheck.outputs.exists != 'false' }}
@@ -200,14 +195,6 @@ jobs:
         run: |
           skopeo inspect --no-creds "docker://${IMAGE}@${DIGEST}" > /dev/null \
               || echo "::warning::${IMAGE}@${DIGEST} is not pullable without credentials (package is private?)"
-
-      - name: Attestation
-        if: ${{ steps.decide.outputs.push == 'true' }}
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          push-to-registry: true
-          subject-name: ${{ steps.image.outputs.name }}
-          subject-digest: ${{ steps.digest.outputs.digest }}
 
       - name: Summary
         id: published

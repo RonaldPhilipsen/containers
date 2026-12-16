@@ -27,7 +27,7 @@ runs:
     - name: Ensure skopeo
       shell: bash
       run: |
-        command -v skopeo >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+        command -v skopeo >/dev/null || { apt-get update -q && apt-get install -y -q skopeo; }
 
     - name: Check Tag
       id: check
@@ -36,7 +36,7 @@ runs:
         IMAGE: ${{ inputs.image }}
         TAG: ${{ inputs.tag }}
         TOKEN: ${{ inputs.token }}
-        ACTOR: ${{ github.actor }}
+        ACTOR: ronaldphilipsen
       run: |
         set -euo pipefail
         ERR="${RUNNER_TEMP}/skopeo-list-tags.err"
