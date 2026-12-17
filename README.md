@@ -14,6 +14,7 @@ scaled down for a personal repository.
 | [db-bridge](apps/db-bridge) | `ghcr.io/ronaldphilipsen/db-bridge` | spiffe-helper (SPIFFE SVID fetch and rotation) plus a small Go mTLS Postgres bridge, on `scratch` (no shell, and db-bridge is PID 1 and supervises spiffe-helper) |
 | [forgejo-job](apps/forgejo-job) | `ghcr.io/ronaldphilipsen/forgejo-job` | Ubuntu 26.04 job image for Forgejo Actions runners: Node.js, Docker CLI with buildx and compose, `gh`, `yq`, `envsubst`, Python and C/C++ build tools (gcc, clang, cmake, mold, lld). Runs as user 1000 |
 | [jellyfin-desktop](apps/jellyfin-desktop) | `ghcr.io/ronaldphilipsen/jellyfin-desktop` | [Jellyfin Desktop](https://github.com/jellyfin/jellyfin-desktop) built from source on Debian trixie and pruned onto `scratch` (no shell, a Go launcher is PID 1, supervises the client, sets the server and the HDMI audio output, and sends OpenTelemetry metrics and traces), as a Wayland client for a kiosk compositor (weston kiosk-shell) |
+| [runner-k8s-plugin](apps/runner-k8s-plugin) | `ghcr.io/ronaldphilipsen/runner-k8s-plugin` | [Plugin](https://git.erwanleboucher.dev/eleboucher/runner-k8s-plugin) that runs the jobs of a Forgejo runner as Kubernetes pods, built from a reviewed commit on distroless `static`. Runs as user 1000. GPL-3.0-or-later |
 | [vchord](apps/vchord) | `ghcr.io/ronaldphilipsen/vchord` | [VectorChord](https://github.com/pgsty/vchord) from the pgsty fork as a CloudNativePG image-volume extension (`lib/`, `share/extension/`, `licenses/` on `scratch`). The tag is `<vchord>-<PostgreSQL major>-<Debian release>`, for example `1.5.0-18-trixie`. Use it with `ghcr.io/cloudnative-pg/pgvector` for the same major and release |
 
 ## Layout
@@ -74,6 +75,11 @@ To build again by hand, run the `Release` workflow with `workflow_dispatch`
 When Renovate bumps a download version (for example `SPIFFE_HELPER_VERSION`),
 also update its `*_SHA256` ARG and the app `VERSION` in the same pull request.
 If the checksum is stale, the build fails at `sha256sum -c`.
+
+For runner-k8s-plugin, Renovate changes only `UPSTREAM_VERSION`, and it never
+merges that pull request by itself. The build fails until `UPSTREAM_COMMIT` is the
+commit of the new tag. Review the source between the two commits first, and then
+update `UPSTREAM_COMMIT` in the same pull request.
 
 ## Local build
 

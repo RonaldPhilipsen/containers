@@ -95,5 +95,14 @@
       ],
       automerge: true,
     },
+    {
+      description: [
+        'Never auto-merge runner-k8s-plugin, because a person must review the new source',
+      ],
+      matchPackageNames: [
+        'https://git.erwanleboucher.dev/eleboucher/runner-k8s-plugin',
+      ],
+      automerge: false,
+    },
   ],
 }
