@@ -1,0 +1,413 @@
+Send the environment of an exec through stdin
+
+An exec request to the Kubernetes API has the whole command line in its URL.
+Exec() put each environment variable on that command line, as an argument of
+env(1). So the API server audit log, and the access log of each proxy before the
+API server, stored the values. The debug log of the plugin had the same URL, and
+connection errors took it to the runner and into the job output.
+
+Exec() now sends the environment through stdin, as shell code that replaces the
+shell with env(1) and the command. The URL has only the command itself, the
+working directory and the exec marker. The debug log has the path of the URL, and
+errors do not contain the query.
+
+This file changes runner-k8s-plugin v13.3.1 (GPL-3.0-or-later), and has the same
+licence. 2026-12-17.
+
+diff --git a/k8s_exec_env_test.go b/k8s_exec_env_test.go
+new file mode 100644
+index 0000000..4f4ebc5
+--- /dev/null
++++ b/k8s_exec_env_test.go
+@@ -0,0 +1,262 @@
++package main
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"io"
++	"log/slog"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"os/exec"
++	"strconv"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/client-go/kubernetes"
++	"k8s.io/client-go/rest"
++	"k8s.io/client-go/tools/remotecommand"
++	k8sexec "k8s.io/client-go/util/exec"
++	"k8s.io/streaming/pkg/httpstream"
++	"k8s.io/streaming/pkg/httpstream/spdy"
++)
++
++// trickyEnv has values that a shell or a URL could change. Each value contains
++// "canary", which must not appear in a URL, a log or an error.
++func trickyEnv() map[string]string {
++	var allBytes strings.Builder
++	for b := 1; b < 256; b++ {
++		allBytes.WriteByte(byte(b))
++	}
++	return map[string]string{
++		"INPUT_GITHUB-TOKEN":  "canary-dash",
++		"INPUT_WITH SPACE":    "canary space",
++		"it's":                "canary 'single' ''",
++		"QUOTES":              `canary "double" '\'' \' \\ \n`,
++		"EXPANSION":           "canary $HOME ${HOME} $(id) `id` !! * ~ %s & ; | } # {",
++		"NEWLINES":            "\ncanary\r\n\nline\n\n",
++		"UNICODE":             "canary é ü 日本語 🚀 \u0081\u0088",
++		"ALL_BYTES":           "canary" + allBytes.String(),
++		"EMPTY":               "",
++		"EQUALS":              "canary=a=b",
++		"LARGE":               "canary" + strings.Repeat("x'", 60*1024),
++		"LARGE2":              "canary" + strings.Repeat("\n", 120*1024),
++		"DASH_PREFIX":         "--canary",
++		"GITHUB_EVENT_INPUTS": `{"canary": "a\"b"}`,
++	}
++}
++
++func parseEnv0(out []byte) map[string]string {
++	got := map[string]string{}
++	for _, entry := range strings.Split(string(out), "\x00") {
++		if k, v, ok := strings.Cut(entry, "="); ok {
++			got[k] = v
++		}
++	}
++	return got
++}
++
++// execServer is an API server whose exec subresource runs the command on this
++// machine. It refuses WebSocket, so it also covers the fallback to SPDY.
++type execServer struct {
++	mu   sync.Mutex
++	urls []string
++}
++
++func (s *execServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	s.mu.Lock()
++	s.urls = append(s.urls, r.URL.String())
++	s.mu.Unlock()
++	if r.Header.Get("Upgrade") == "websocket" {
++		http.Error(w, "no websocket", http.StatusForbidden)
++		return
++	}
++	if _, err := httpstream.Handshake(r, w, []string{"v4.channel.k8s.io"}); err != nil {
++		return
++	}
++	q := r.URL.Query()
++	want := 1 // the error stream
++	for _, name := range []string{"stdin", "stdout", "stderr"} {
++		if q.Get(name) == "true" {
++			want++
++		}
++	}
++	streamCh := make(chan httpstream.Stream, 4)
++	conn := spdy.NewResponseUpgrader().UpgradeResponse(w, r, func(st httpstream.Stream, _ <-chan struct{}) error {
++		streamCh <- st
++		return nil
++	})
++	if conn == nil {
++		return
++	}
++	defer conn.Close()
++	streams := map[string]httpstream.Stream{}
++	for range want {
++		st := <-streamCh
++		streams[st.Headers().Get("streamType")] = st
++	}
++
++	cmd := exec.CommandContext(r.Context(), q["command"][0], q["command"][1:]...)
++	var stdin io.WriteCloser
++	if st := streams["stdin"]; st != nil {
++		// Leave stdin open, as a protocol without a close signal does.
++		stdin, _ = cmd.StdinPipe()
++		go func() { _, _ = io.Copy(stdin, st) }()
++	}
++	if st := streams["stdout"]; st != nil {
++		cmd.Stdout = st
++	}
++	if st := streams["stderr"]; st != nil {
++		cmd.Stderr = st
++	}
++	status := metav1.Status{Status: metav1.StatusSuccess}
++	if err := cmd.Run(); err != nil {
++		var exitErr *exec.ExitError
++		if !errors.As(err, &exitErr) {
++			status = metav1.Status{Status: metav1.StatusFailure, Message: err.Error()}
++		} else {
++			status = metav1.Status{
++				Status: metav1.StatusFailure,
++				Reason: "NonZeroExitCode",
++				Details: &metav1.StatusDetails{Causes: []metav1.StatusCause{
++					{Type: "ExitCode", Message: strconv.Itoa(exitErr.ExitCode())},
++				}},
++			}
++		}
++	}
++	body, _ := json.Marshal(status)
++	_, _ = streams["error"].Write(body)
++	for _, st := range streams {
++		_ = st.Close()
++	}
++	<-conn.CloseChan()
++}
++
++func newExecTestJob(t *testing.T, host string, stdout, stderr io.Writer) *K8sJob {
++	t.Helper()
++	cfg := &rest.Config{Host: host}
++	client, err := kubernetes.NewForConfig(cfg)
++	require.NoError(t, err)
++	return &K8sJob{client: client, restCfg: cfg, podName: "pod", namespace: "ns", stdout: stdout, stderr: stderr}
++}
++
++func captureDebugLog(t *testing.T) *bytes.Buffer {
++	t.Helper()
++	var buf bytes.Buffer
++	old := slog.Default()
++	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
++	t.Cleanup(func() { slog.SetDefault(old) })
++	return &buf
++}
++
++func TestK8sJob_Exec_KeepsEnvOutOfURLAndLog(t *testing.T) {
++	for _, workdir := range []string{"", t.TempDir() + "/it's a $dir"} {
++		srv := &execServer{}
++		ts := httptest.NewServer(srv)
++		t.Cleanup(ts.Close)
++		log := captureDebugLog(t)
++		env := trickyEnv()
++
++		var stdout, stderr bytes.Buffer
++		p := newExecTestJob(t, ts.URL, &stdout, &stderr)
++		require.NoError(t, p.Exec([]string{"cat", "/proc/self/environ"}, env, "", workdir)(t.Context()), stderr.String())
++
++		got := parseEnv0(stdout.Bytes())
++		for k, v := range env {
++			assert.True(t, got[k] == v, "%s changed on its way to the command", k)
++		}
++		assert.NotEmpty(t, got[execIDEnv])
++
++		// Each exec is a WebSocket request and then a SPDY request.
++		last := srv.urls[len(srv.urls)-1]
++		assert.GreaterOrEqual(t, len(srv.urls), 2)
++		for _, u := range srv.urls {
++			query, err := url.QueryUnescape(u)
++			require.NoError(t, err)
++			assert.NotContains(t, query, "canary")
++			for k := range env {
++				assert.NotContains(t, query, k+"=")
++			}
++		}
++		assert.Contains(t, last, "stdin=true")
++		assert.NotContains(t, log.String(), "canary")
++		assert.Contains(t, log.String(), "/api/v1/namespaces/ns/pods/pod/exec")
++		assert.NotContains(t, log.String(), "command=")
++	}
++}
++
++func TestK8sJob_Exec_ExitCodeStdinAndWorkdir(t *testing.T) {
++	ts := httptest.NewServer(&execServer{})
++	t.Cleanup(ts.Close)
++	dir := t.TempDir()
++
++	var stdout, stderr bytes.Buffer
++	p := newExecTestJob(t, ts.URL, &stdout, &stderr)
++	// cat proves that stdin is empty and not the rest of the environment.
++	command := []string{"sh", "-c", `pwd; cat; echo "$A $1"; exit 42`, "sh", "an 'argument'"}
++	err := p.Exec(command, map[string]string{"A": "value"}, "", dir)(t.Context())
++
++	var ce k8sexec.CodeExitError
++	require.ErrorAs(t, err, &ce)
++	assert.Equal(t, 42, ce.Code)
++	assert.Equal(t, dir+"\nvalue an 'argument'\n", stdout.String())
++	assert.Empty(t, stderr.String())
++}
++
++func TestK8sJob_Exec_ConnectionErrorHasNoQuery(t *testing.T) {
++	ts := httptest.NewServer(http.NotFoundHandler())
++	host := ts.URL
++	ts.Close()
++
++	log := captureDebugLog(t)
++	p := newExecTestJob(t, host, io.Discard, io.Discard)
++	err := p.Exec([]string{"echo", "canary"}, map[string]string{"A": "canary"}, "", "")(t.Context())
++	require.Error(t, err)
++	assert.NotContains(t, err.Error(), "canary")
++	assert.NotContains(t, err.Error(), "command=")
++	assert.NotContains(t, log.String(), "canary")
++}
++
++func TestExecutorErrorsMaskTheQuery(t *testing.T) {
++	cause := &url.Error{Op: "Post", URL: "https://host/exec?command=canary", Err: io.ErrUnexpectedEOF}
++	e := queryMaskingExecutor{Executor: fakeExecutor{err: cause}, query: "command=canary"}
++
++	err := e.StreamWithContext(t.Context(), remotecommand.StreamOptions{})
++	assert.EqualError(t, err, `Post "https://host/exec?<masked>": unexpected EOF`)
++	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
++}
++
++func TestExecCommand_IncompleteStdinDoesNotRunTheCommand(t *testing.T) {
++	env := map[string]string{"A": "canary", "B": "it's canary\n"}
++	args, stdin, err := execCommand("M=1", "", env, []string{"echo", "ran"})
++	require.NoError(t, err)
++	script, err := io.ReadAll(stdin)
++	require.NoError(t, err)
++
++	for n := range len(script) {
++		cmd := exec.Command(args[0], args[1:]...)
++		cmd.Stdin = bytes.NewReader(script[:n])
++		out, err := cmd.CombinedOutput()
++		require.Error(t, err, "%d of %d bytes", n, len(script))
++		assert.NotContains(t, string(out), "ran")
++		assert.NotContains(t, string(out), "canary")
++	}
++}
++
++func TestExecCommand_RejectsNUL(t *testing.T) {
++	_, _, err := execCommand("M=1", "", map[string]string{"A": "canary\x00"}, []string{"true"})
++	require.ErrorContains(t, err, `"A"`)
++	assert.NotContains(t, err.Error(), "canary")
++}
++
++func TestExecCommand_WithoutEnvUsesNoShell(t *testing.T) {
++	args, stdin, err := execCommand("M=1", "", nil, []string{"env", "-0"})
++	require.NoError(t, err)
++	assert.Nil(t, stdin)
++	assert.Equal(t, []string{"env", "M=1", "env", "-0"}, args)
++}
+diff --git a/k8s_pod.go b/k8s_pod.go
+index 74e68db..14d1a53 100644
+--- a/k8s_pod.go
++++ b/k8s_pod.go
+@@ -210,23 +210,10 @@ func (p *K8sJob) Exec(command []string, env map[string]string, user, workdir str
+ 			}
+ 		}
+ 
+-		// env(1) handles variable names with dashes (e.g. INPUT_SHOW-PROGRESS)
+-		// that POSIX export rejects. env -C is not portable (missing in BusyBox),
+-		// so workdir uses sh+cd instead.
+ 		execID := uuid.NewString()
+-		envcmd := []string{"env", execIDEnv + "=" + execID}
+-		for k, v := range env {
+-			envcmd = append(envcmd, k+"="+v)
+-		}
+-		var fullCmd []string
+-		if workdir != "" {
+-			fullCmd = slices.Concat(
+-				[]string{"sh", "-c", `cd "$0" && exec "$@"`, workdir},
+-				envcmd,
+-				command,
+-			)
+-		} else {
+-			fullCmd = slices.Concat(envcmd, command)
++		fullCmd, stdin, err := execCommand(execIDEnv+"="+execID, workdir, env, command)
++		if err != nil {
++			return err
+ 		}
+ 
+ 		p.mu.Lock()
+@@ -236,7 +223,7 @@ func (p *K8sJob) Exec(command []string, env map[string]string, user, workdir str
+ 		exec, err := p.newExecCommand(p.podName, &corev1.PodExecOptions{
+ 			Container: k8sMainContainerName,
+ 			Command:   fullCmd,
+-			Stdin:     false,
++			Stdin:     stdin != nil,
+ 			Stdout:    stdout != nil,
+ 			Stderr:    stderr != nil,
+ 			TTY:       false,
+@@ -246,6 +233,7 @@ func (p *K8sJob) Exec(command []string, env map[string]string, user, workdir str
+ 		}
+ 
+ 		err = exec.StreamWithContext(ctx, remotecommand.StreamOptions{
++			Stdin:  stdin,
+ 			Stdout: stdout,
+ 			Stderr: stderr,
+ 		})
+@@ -260,6 +248,41 @@ func (p *K8sJob) Exec(command []string, env map[string]string, user, workdir str
+ 	}
+ }
+ 
++// execEnvScript changes to the directory $1, if it is set, and runs the $2 bytes of
++// shell code that it reads from stdin. The byte count avoids a wait for the end of
++// stdin, which not every exec protocol can signal. The command itself gets an empty
++// stdin. The code replaces the shell, so the last part runs only without any code.
++const execEnvScript = `[ -z "$1" ] || cd "$1" && eval "$(head -c "$2")" </dev/null && echo "no environment on stdin" >&2 && exit 1`
++
++// execCommand returns the command line and the stdin of an exec. The command line
++// becomes a part of the request URL, which API servers and proxies log, so the
++// variables in env go through stdin.
++func execCommand(marker, workdir string, env map[string]string, command []string) ([]string, io.Reader, error) {
++	if len(env) == 0 && workdir == "" {
++		return slices.Concat([]string{"env", marker}, command), nil, nil
++	}
++
++	// env(1) handles variable names with dashes (e.g. INPUT_SHOW-PROGRESS)
++	// that POSIX export rejects. env -C is not portable (missing in BusyBox),
++	// so workdir uses sh+cd instead. The braces make truncated input a syntax
++	// error, so a command never runs with only a part of its environment. Nothing
++	// may follow "$@" but the brace: bash prints the line of some syntax errors.
++	var script strings.Builder
++	script.WriteString("{ shift 2; exec env")
++	for k, v := range env {
++		if strings.ContainsRune(k+v, 0) {
++			return nil, nil, fmt.Errorf("environment variable %q contains a NUL byte", k)
++		}
++		script.WriteString(" '" + strings.ReplaceAll(k+"="+v, "'", `'\''`) + "'")
++	}
++	script.WriteString(` "$@"; }`)
++
++	return slices.Concat(
++		[]string{"env", marker, "sh", "-c", execEnvScript, "sh", workdir, strconv.Itoa(script.Len())},
++		command,
++	), strings.NewReader(script.String()), nil
++}
++
+ // execIDEnv tags Exec processes so a cancelled command can be killed:
+ // closing a Kubernetes exec stream leaves the remote process running.
+ const execIDEnv = "FORGEJO_RUNNER_K8S_EXEC_ID"
+@@ -1246,7 +1269,7 @@ func (p *K8sJob) newExecCommand(podName string, opts *corev1.PodExecOptions) (re
+ 		SubResource("exec")
+ 	req.VersionedParams(opts, scheme.ParameterCodec)
+ 	url := req.URL()
+-	slog.Debug("exec: URL", "url", url.String())
++	slog.Debug("exec: URL", "path", url.Path)
+ 
+ 	wsExec, err := remotecommand.NewWebSocketExecutor(p.restCfg, "GET", url.String())
+ 	if err != nil {
+@@ -1264,5 +1287,28 @@ func (p *K8sJob) newExecCommand(podName string, opts *corev1.PodExecOptions) (re
+ 	if err != nil {
+ 		return nil, fmt.Errorf("create fallback executor: %w", err)
+ 	}
+-	return exec, nil
++	return queryMaskingExecutor{Executor: exec, query: url.RawQuery}, nil
++}
++
++// queryMaskingExecutor removes the query of the exec URL, which contains the
++// command line, from errors. They end up in logs and in the job output.
++type queryMaskingExecutor struct {
++	remotecommand.Executor
++	query string
+ }
++
++func (e queryMaskingExecutor) StreamWithContext(ctx context.Context, opts remotecommand.StreamOptions) error {
++	err := e.Executor.StreamWithContext(ctx, opts)
++	if err == nil || !strings.Contains(err.Error(), e.query) {
++		return err
++	}
++	return maskedError{err: err, query: e.query}
++}
++
++type maskedError struct {
++	err   error
++	query string
++}
++
++func (e maskedError) Error() string { return strings.ReplaceAll(e.err.Error(), e.query, "<masked>") }
++func (e maskedError) Unwrap() error { return e.err }

@@ -11,9 +11,10 @@ CID=""
 cleanup() { [[ -z "$CID" ]] || docker rm -f "$CID" >/dev/null; }
 trap cleanup EXIT
 
-# The GPL requires the licence text next to the program
+# The GPL requires the licence text next to the program, and the changes to it
 CID=$(docker create "$IMAGE")
 docker cp "$CID:/licenses/LICENSE" - | tar -xO | grep 'GNU GENERAL PUBLIC LICENSE' >/dev/null
+docker cp "$CID:/licenses/patches" - | tar -t | grep '\.patch$' >/dev/null
 docker rm "$CID" >/dev/null
 
 # Start it as the chart does: a socket in a shared volume, not root, no

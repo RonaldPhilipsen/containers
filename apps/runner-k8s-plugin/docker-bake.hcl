@@ -21,7 +21,7 @@ variable "UPSTREAM_COMMIT" {
 // image tag, is major.minor.patch.build. Never reset BUILD, because Renovate
 // in home-ops orders the tags by it.
 variable "BUILD" {
-  default = "1"
+  default = "2"
 }
 
 variable "VERSION" {
@@ -45,7 +45,7 @@ target "image" {
   }
   labels = {
     "org.opencontainers.image.source" = "https://github.com/RonaldPhilipsen/containers"
-    "org.opencontainers.image.description" = "Forgejo runner plugin that runs jobs as Kubernetes pods"
+    "org.opencontainers.image.description" = "Forgejo runner plugin that runs jobs as Kubernetes pods (modified, see /licenses/patches)"
   }
 }
 
