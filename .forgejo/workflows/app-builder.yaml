@@ -173,6 +173,8 @@ jobs:
             *.labels.org.opencontainers.image.revision=${{ github.sha }}
             *.output=type=image,push=true
             *.platform=${{ steps.app-options.outputs.platforms }}
+            *.attest=type=provenance,mode=max,version=v1
+            *.attest=type=sbom
           source: ./apps/${{ inputs.app }}
           targets: image
 
@@ -191,11 +193,33 @@ jobs:
       - name: Install Cosign
         if: ${{ steps.decide.outputs.push == 'true' }}
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
 
-      # Sign the digest, because a tag can move. No entry in the public
-      # transparency log: it would show the digests of private packages too.
+      # BuildKit stores the provenance and the SBOM in the image, but they are
+      # not signed. Read them back to sign them with the image key. A
+      # multi-platform image has one of each per platform: attest the index
+      # digest, which is what clients pull, with the linux/amd64 one. The
+      # platforms share the source and the build config.
+      - name: Extract Attestations
+        if: ${{ steps.decide.outputs.push == 'true' }}
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: |
+          set -o pipefail
+          # shellcheck disable=SC2016 # $k is a jq variable
+          PICK='if has($k) then .[$k] else (.["linux/amd64"] // ([.[]] | first)).[$k] end'
+          docker buildx imagetools inspect "${IMAGE}@${DIGEST}" --format '{{ json .Provenance }}' \
+              | jq --exit-status --arg k SLSA "${PICK} // error(\"no provenance\")" > "${RUNNER_TEMP}/provenance.json"
+          docker buildx imagetools inspect "${IMAGE}@${DIGEST}" --format '{{ json .SBOM }}' \
+              | jq --exit-status --arg k SPDX "${PICK} // error(\"no SBOM\")" > "${RUNNER_TEMP}/sbom.json"
+
+      # Sign the digest, because a tag can move. The signature and the
+      # attestations go to the public transparency log (Rekor), also for
+      # private packages, so anyone can check when they were made.
       # Cosign uses the registry login of the push.
-      - name: Sign Image
+      - name: Sign And Attest Image
         if: ${{ steps.decide.outputs.push == 'true' }}
         env:
           IMAGE: ${{ steps.image.outputs.name }}
@@ -203,17 +227,22 @@ jobs:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
         run: |
-          cosign sign --yes --key env://COSIGN_PRIVATE_KEY \
-              --use-signing-config=false --tlog-upload=false "${IMAGE}@${DIGEST}"
+          cosign sign --yes --key env://COSIGN_PRIVATE_KEY "${IMAGE}@${DIGEST}"
+          cosign attest --yes --key env://COSIGN_PRIVATE_KEY --type slsaprovenance1 \
+              --predicate "${RUNNER_TEMP}/provenance.json" "${IMAGE}@${DIGEST}"
+          cosign attest --yes --key env://COSIGN_PRIVATE_KEY --type spdxjson \
+              --predicate "${RUNNER_TEMP}/sbom.json" "${IMAGE}@${DIGEST}"
 
       # A wrong key or a broken upload must fail the release, not the first pull
-      - name: Verify Signature
+      - name: Verify Signature And Attestations
         if: ${{ steps.decide.outputs.push == 'true' }}
         env:
           IMAGE: ${{ steps.image.outputs.name }}
           DIGEST: ${{ steps.digest.outputs.digest }}
         run: |
-          cosign verify --key cosign.pub --insecure-ignore-tlog "${IMAGE}@${DIGEST}" > /dev/null
+          cosign verify --key cosign.pub "${IMAGE}@${DIGEST}" > /dev/null
+          cosign verify-attestation --key cosign.pub --type slsaprovenance1 "${IMAGE}@${DIGEST}" > /dev/null
+          cosign verify-attestation --key cosign.pub --type spdxjson "${IMAGE}@${DIGEST}" > /dev/null
 
       - name: Check Anonymous Pull
         if: ${{ steps.decide.outputs.push == 'true' }}

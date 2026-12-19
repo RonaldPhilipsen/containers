@@ -44,14 +44,18 @@ image: ghcr.io/ronaldphilipsen/db-bridge:1.1.3@sha256:<digest>
 
 ## Verify an image
 
-CI signs each released digest with the cosign key in the Forgejo secrets. The public
-key is [`cosign.pub`](cosign.pub). The signatures are not in the public
-transparency log, so tell cosign not to look there:
+CI signs each released digest with the cosign key in the Forgejo secrets, and
+attests its SLSA provenance and SPDX SBOM, which BuildKit makes. The public key
+is [`cosign.pub`](cosign.pub). The signature and the attestations are in the
+public transparency log (Rekor):
 
 ```sh
-cosign verify --key cosign.pub --insecure-ignore-tlog \
+cosign verify --key cosign.pub ghcr.io/ronaldphilipsen/db-bridge@sha256:<digest>
+cosign verify-attestation --key cosign.pub --type slsaprovenance1 \
     ghcr.io/ronaldphilipsen/db-bridge@sha256:<digest>
 ```
+
+Use `--type spdxjson` for the SBOM.
 
 Images released before the move to Forgejo also have a GitHub build
 provenance attestation.
@@ -65,7 +69,7 @@ provenance attestation.
    reset `BUILD`: Renovate in home-ops orders these tags by it.
 3. Merge to `main`. The `Release` workflow builds every changed app, pushes the
    new tag, reads the digest back from the registry, checks that the image can
-   be pulled without credentials, and signs the digest with cosign.
+   be pulled without credentials, and signs and attests the digest with cosign.
 
 To build again by hand, run the `Release` workflow with `workflow_dispatch`
 (`app`, `release`, `no-cache`).
@@ -78,8 +82,8 @@ To build again by hand, run the `Release` workflow with `workflow_dispatch`
   pushing, and runs shellcheck and zizmor.
 - `app-builder.yaml`: reusable. It reads `docker-bake.hcl`, checks the tag,
   builds the image with `docker buildx bake`, and runs `test.sh`. On a release,
-  if the tag is new, it pushes the image, signs its digest and verifies the
-  signature.
+  if the tag is new, it pushes the image with its provenance and SBOM, signs
+  and attests its digest, and verifies the signature and the attestations.
 
 ## Renovate
 
