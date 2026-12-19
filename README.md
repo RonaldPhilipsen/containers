@@ -42,6 +42,20 @@ Pin images by digest, for example:
 image: ghcr.io/ronaldphilipsen/db-bridge:1.1.3@sha256:<digest>
 ```
 
+## Verify an image
+
+CI signs each released digest with the cosign key in the Forgejo secrets. The public
+key is [`cosign.pub`](cosign.pub). The signatures are not in the public
+transparency log, so tell cosign not to look there:
+
+```sh
+cosign verify --key cosign.pub --insecure-ignore-tlog \
+    ghcr.io/ronaldphilipsen/db-bridge@sha256:<digest>
+```
+
+Images released before the move to Forgejo also have a GitHub build
+provenance attestation.
+
 ## Release an app
 
 1. Change files in `apps/<app>/`.
@@ -51,7 +65,7 @@ image: ghcr.io/ronaldphilipsen/db-bridge:1.1.3@sha256:<digest>
    reset `BUILD`: Renovate in home-ops orders these tags by it.
 3. Merge to `main`. The `Release` workflow builds every changed app, pushes the
    new tag, reads the digest back from the registry, checks that the image can
-   be pulled without credentials, and adds a build provenance attestation.
+   be pulled without credentials, and signs the digest with cosign.
 
 To build again by hand, run the `Release` workflow with `workflow_dispatch`
 (`app`, `release`, `no-cache`).
@@ -64,7 +78,8 @@ To build again by hand, run the `Release` workflow with `workflow_dispatch`
   pushing, and runs shellcheck and zizmor.
 - `app-builder.yaml`: reusable. It reads `docker-bake.hcl`, checks the tag,
   builds the image with `docker buildx bake`, and runs `test.sh`. On a release,
-  if the tag is new, it pushes the image.
+  if the tag is new, it pushes the image, signs its digest and verifies the
+  signature.
 
 ## Renovate
 

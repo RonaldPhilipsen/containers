@@ -187,6 +187,34 @@ jobs:
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::bad digest '$DIGEST'"; exit 1; }
           echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
 
+      # Fulcio does not trust the OIDC issuer of Forgejo, so sign with a key
+      - name: Install Cosign
+        if: ${{ steps.decide.outputs.push == 'true' }}
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Sign the digest, because a tag can move. No entry in the public
+      # transparency log: it would show the digests of private packages too.
+      # Cosign uses the registry login of the push.
+      - name: Sign Image
+        if: ${{ steps.decide.outputs.push == 'true' }}
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          cosign sign --yes --key env://COSIGN_PRIVATE_KEY \
+              --use-signing-config=false --tlog-upload=false "${IMAGE}@${DIGEST}"
+
+      # A wrong key or a broken upload must fail the release, not the first pull
+      - name: Verify Signature
+        if: ${{ steps.decide.outputs.push == 'true' }}
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: |
+          cosign verify --key cosign.pub --insecure-ignore-tlog "${IMAGE}@${DIGEST}" > /dev/null
+
       - name: Check Anonymous Pull
         if: ${{ steps.decide.outputs.push == 'true' }}
         env:
