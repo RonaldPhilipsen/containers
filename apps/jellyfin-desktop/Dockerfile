@@ -59,6 +59,10 @@ RUN \
 RUN git clone --depth 1 --recurse-submodules --shallow-submodules \
         --branch "v${UPSTREAM_VERSION#v}" https://github.com/jellyfin/jellyfin-desktop.git /src
 WORKDIR /src
+# Ninja starts one compile job for each CPU of the node, also when the build
+# has a lower CPU limit. In CI that was 34 jobs, which did not fit in the
+# 8 GiB of the job pod: the build stalled at the memory limit and failed.
+ARG BUILD_JOBS=4
 # MpvQt comes from the bundled submodule, as in upstream dev/linux/build.sh.
 RUN \
     cmake -B build -G Ninja \
@@ -66,7 +70,7 @@ RUN \
         -DCMAKE_INSTALL_PREFIX=/usr \
         -DUSE_STATIC_MPVQT=ON \
         -DCHECK_FOR_UPDATES=OFF \
-    && cmake --build build \
+    && cmake --build build --parallel "${BUILD_JOBS}" \
     && DESTDIR=/out cmake --install build
 # Record the Debian packages that own the shared libraries the binary links.
 # The runtime stage installs exactly these, so no -dev package leaks in.
