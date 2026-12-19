@@ -193,7 +193,13 @@ jobs:
           IMAGE: ${{ steps.image.outputs.name }}
           DIGEST: ${{ steps.digest.outputs.digest }}
         run: |
-          skopeo inspect --no-creds "docker://${IMAGE}@${DIGEST}" > /dev/null \
+          REGISTRY="${IMAGE%%/*}"
+          REPOSITORY="${IMAGE#*/}"
+          BEARER=$(curl --fail --silent "https://${REGISTRY}/token?service=${REGISTRY}&scope=repository:${REPOSITORY}:pull" | jq --raw-output '.token // empty') || BEARER=""
+          [[ -n "$BEARER" ]] && curl --fail --silent --output /dev/null \
+              --header "Authorization: Bearer ${BEARER}" \
+              --header "Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json" \
+              "https://${REGISTRY}/v2/${REPOSITORY}/manifests/${DIGEST}" \
               || echo "::warning::${IMAGE}@${DIGEST} is not pullable without credentials (package is private?)"
 
       - name: Summary

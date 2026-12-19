@@ -24,11 +24,8 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Ensure skopeo
-      shell: bash
-      run: |
-        command -v skopeo >/dev/null || { apt-get update -q && apt-get install -y -q skopeo; }
-
+    # The job image has curl and jq, and no skopeo. The job is not root, so
+    # it cannot install packages.
     - name: Check Tag
       id: check
       shell: bash
@@ -39,23 +36,37 @@ runs:
         ACTOR: ronaldphilipsen
       run: |
         set -euo pipefail
-        ERR="${RUNNER_TEMP}/skopeo-list-tags.err"
-        # Try with the token first; fall back to anonymous (works for public packages
-        # that this repository's token has not been granted access to).
-        if OUT=$(skopeo list-tags --creds "${ACTOR}:${TOKEN}" "docker://${IMAGE}" 2>"$ERR") \
-            || OUT=$(skopeo list-tags --no-creds "docker://${IMAGE}" 2>>"$ERR"); then
-            TAGS=$(jq --raw-output '.Tags[]' <<< "$OUT")
-        elif grep -qiE 'name unknown|repository name not known' "$ERR"; then
-            echo "Repository ${IMAGE} does not exist yet"
-            TAGS=""
-        else
-            cat "$ERR" >&2
-            echo "::error::Could not list tags for ${IMAGE}"
-            exit 1
+        REGISTRY="${IMAGE%%/*}"
+        REPOSITORY="${IMAGE#*/}"
+        ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+
+        # Prints the HTTP status of the manifest request, or nothing if the
+        # registry gives no pull token. GHCR answers 404 to a request with a
+        # bad token, so a 404 means "no such tag" only with a token it issued.
+        manifest_status() {
+            local bearer
+            bearer=$(curl --fail --silent --show-error "$@" \
+                "https://${REGISTRY}/token?service=${REGISTRY}&scope=repository:${REPOSITORY}:pull" \
+                | jq --raw-output '.token // empty') || return 0
+            [[ -n "$bearer" ]] || return 0
+            curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+                --header "Authorization: Bearer ${bearer}" --header "Accept: ${ACCEPT}" \
+                "https://${REGISTRY}/v2/${REPOSITORY}/manifests/${TAG}"
+        }
+
+        # Try with the token first. It also sees private packages, and for it a
+        # package that does not exist yet is a 404. Fall back to anonymous,
+        # which works for public packages when the token is refused.
+        STATUS=$(manifest_status --user "${ACTOR}:${TOKEN}")
+        if [[ "$STATUS" != "200" && "$STATUS" != "404" ]]; then
+            echo "With the token: status '${STATUS:-no pull token}'. Trying without credentials."
+            STATUS=$(manifest_status)
         fi
-        echo "Existing tags:"; echo "${TAGS:-<none>}"
-        if grep -qxF -- "$TAG" <<< "$TAGS"; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-        else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-        fi
+        case "$STATUS" in
+            200) echo "${IMAGE}:${TAG} exists"; echo "exists=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "${IMAGE}:${TAG} does not exist"; echo "exists=false" >> "$GITHUB_OUTPUT" ;;
+            *)
+                echo "::error::Could not look up ${IMAGE}:${TAG} (status '${STATUS:-no pull token}')"
+                exit 1
+                ;;
+        esac
