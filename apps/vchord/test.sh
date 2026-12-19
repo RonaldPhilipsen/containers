@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Smoke test for the vchord extension image. Usage: test.sh <image>
-# Mounts the image and CloudNativePG's pgvector image into a CloudNativePG
-# PostgreSQL container the way the operator does (/extensions/<name>), then
+# Copies the image and CloudNativePG's pgvector image into a CloudNativePG
+# PostgreSQL container at the paths that the operator mounts (/extensions/<name>), then
 # creates the extension, builds a vchordrq index, and runs an ANN query.
 set -euo pipefail
 IMAGE="$1"
@@ -28,18 +28,19 @@ trap cleanup EXIT
 
 # The image is FROM scratch: copy its files out through a created container.
 docker create --name "$NAME-x" "$IMAGE" /none >/dev/null
-docker cp "$NAME-x:/" "$WORK/vchord"
+mkdir "$WORK/extensions"
+docker cp "$NAME-x:/" "$WORK/extensions/vchord"
 docker pull -q "$PGVECTOR" >/dev/null
 docker create --name "$NAME-v" "$PGVECTOR" /none >/dev/null
-docker cp "$NAME-v:/" "$WORK/pgvector"
-test -f "$WORK/vchord/lib/vchord.so"
-test -f "$WORK/vchord/share/extension/vchord.control"
-test -f "$WORK/vchord/licenses/postgresql-${PG_MAJOR}-vchord/copyright"
+docker cp "$NAME-v:/" "$WORK/extensions/pgvector"
+test -f "$WORK/extensions/vchord/lib/vchord.so"
+test -f "$WORK/extensions/vchord/share/extension/vchord.control"
+test -f "$WORK/extensions/vchord/licenses/postgresql-${PG_MAJOR}-vchord/copyright"
 chmod -R a+rX "$WORK"
 
-docker run -d --name "$NAME" \
-    -v "$WORK/vchord:/extensions/vchord:ro,z" \
-    -v "$WORK/pgvector:/extensions/pgvector:ro,z" \
+# Copy the files into the container. A bind mount fails in CI: the Docker
+# daemon runs in another container and does not see this directory.
+docker create --name "$NAME" \
     --entrypoint sh "$POSTGRES" -c '
         set -e
         initdb -D /tmp/data -U postgres --auth=trust >/dev/null
@@ -49,6 +50,8 @@ docker run -d --name "$NAME" \
             -c "dynamic_library_path=\$libdir:/extensions/vchord/lib:/extensions/pgvector/lib" \
             -c "extension_control_path=\$system:/extensions/vchord/share:/extensions/pgvector/share"
     ' >/dev/null
+docker cp "$WORK/extensions" "$NAME:/"
+docker start "$NAME" >/dev/null
 
 psql() { docker exec -i "$NAME" psql -h /tmp -U postgres -v ON_ERROR_STOP=1 -qAt "$@"; }
 for _ in $(seq 1 30); do
