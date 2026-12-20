@@ -39,7 +39,7 @@
 #                                (case ignored, part of the name is enough),
 #                                for an amplifier on a separate HDMI port.
 #                                If none is connected, the first sink wins
-FROM docker.io/library/debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747 AS build
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS build
 ARG UPSTREAM_VERSION
 ENV DEBIAN_FRONTEND=noninteractive
 # Build-Depends from the upstream debian/control, plus ninja and git.
@@ -92,7 +92,7 @@ COPY launcher/ ./
 RUN go test ./...
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/launcher .
 
-FROM docker.io/library/debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747 AS runtime
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 COPY --from=build /out/packages.txt /tmp/packages.txt
 # ROOTS: the linked libraries (packages.txt), the QML modules the UI imports
@@ -129,7 +129,7 @@ RUN \
     && echo "keep: $(wc -l < /keep.txt) packages, drop: $(tr '\n' ' ' < /drop.txt)"
 COPY --from=build /out/usr/ /usr/
 
-FROM docker.io/library/debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747 AS rootfs
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS rootfs
 COPY --from=runtime / /rootfs/
 # Delete the files and links of every dropped package. Directories stay, so
 # shared directories and the merged-usr links are safe. The C.UTF-8 locale
