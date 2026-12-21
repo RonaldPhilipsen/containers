@@ -9,7 +9,7 @@
 #
 # vchord needs pgvector: mount ghcr.io/cloudnative-pg/pgvector for the same
 # PostgreSQL major and Debian release next to it.
-FROM docker.io/library/debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747 AS fetch
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS fetch
 ARG UPSTREAM_VERSION
 ARG PG_MAJOR
 ARG TARGETARCH
