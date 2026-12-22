@@ -11,7 +11,10 @@
 # coreutils. A Debian stage installs the runtime packages, a prune stage
 # deletes the files of every package outside their dependency closure and of
 # the tools in DROP below, and the build fails if a library is missing. A
-# small static Go launcher replaces a shell entrypoint.
+# small static Go launcher replaces a shell entrypoint. It is the module
+# git.rphilipsen.nl/ronald245/kiosk-launcher, which the build installs at
+# the version LAUNCHER_VERSION. The grayjay-desktop image uses the same
+# launcher.
 #
 # The pod must provide:
 #   WAYLAND_DISPLAY and XDG_RUNTIME_DIR : the compositor socket
@@ -85,12 +88,10 @@ RUN \
 
 FROM docker.io/library/golang:1.27@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS launcher
 ARG VERSION=devel
-WORKDIR /src
-COPY launcher/go.mod launcher/go.sum ./
-RUN go mod download && go mod verify
-COPY launcher/ ./
-RUN go test ./...
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/launcher .
+# renovate: datasource=go depName=git.rphilipsen.nl/ronald245/kiosk-launcher
+ARG LAUNCHER_VERSION=v1.0.0
+RUN CGO_ENABLED=0 GOBIN=/out go install -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
+    "git.rphilipsen.nl/ronald245/kiosk-launcher@${LAUNCHER_VERSION}"
 
 FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
@@ -174,7 +175,7 @@ RUN \
 
 FROM scratch
 COPY --from=rootfs /rootfs/ /
-COPY --from=launcher /out/launcher /usr/local/bin/launcher
+COPY --from=launcher /out/kiosk-launcher /usr/local/bin/launcher
 
 # The Chromium sandbox needs user namespaces, which a pod does not get.
 ENV \
@@ -189,7 +190,7 @@ ENV \
 # the client can open the Wayland socket.
 USER 65532:65532
 
-ENTRYPOINT ["/usr/local/bin/launcher"]
+ENTRYPOINT ["/usr/local/bin/launcher", "/usr/bin/jellyfin-desktop"]
 CMD ["--tv", "--fullscreen"]
 
 # OCI image labels. Keep this block last so that changed values only rebuild this step.
