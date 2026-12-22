@@ -89,7 +89,7 @@ RUN \
 FROM docker.io/library/golang:1.27@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS launcher
 ARG VERSION=devel
 # renovate: datasource=go depName=git.rphilipsen.nl/ronald245/kiosk-launcher
-ARG LAUNCHER_VERSION=v1.0.0
+ARG LAUNCHER_VERSION=v1.1.0
 RUN CGO_ENABLED=0 GOBIN=/out go install -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
     "git.rphilipsen.nl/ronald245/kiosk-launcher@${LAUNCHER_VERSION}"
 
