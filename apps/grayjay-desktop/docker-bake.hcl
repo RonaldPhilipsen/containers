@@ -5,14 +5,16 @@ variable "APP" {
 }
 
 // Upstream app: UPSTREAM_VERSION is the Grayjay Desktop version, a whole
-// number. The newest one is in
-// https://updater.grayjay.app/Apps/Grayjay.Desktop/VersionLast.json. Renovate
-// has no datasource for it, so change UPSTREAM_VERSION and UPSTREAM_SHA256
-// (the sha256 of the Linux x64 zip of that version) by hand.
+// number. Renovate updates it from
+// https://updater.grayjay.app/Apps/Grayjay.Desktop/VersionLast.json and then
+// runs update-sha256.sh, which writes UPSTREAM_SHA256 (the sha256 of the
+// Linux x64 zip of that version). FUTO publishes no checksum, so this one
+// proves only that a build uses the file that Renovate downloaded.
 // CI refuses to push a tag that already exists in GHCR, so a change to the
 // image without a new Grayjay version needs a new BUILD. VERSION, the image
 // tag, is UPSTREAM_VERSION.BUILD.
 variable "UPSTREAM_VERSION" {
+  // renovate: datasource=custom.grayjay-desktop depName=grayjay-desktop versioning=regex:^(?<major>\d+)$
   default = "29"
 }
 

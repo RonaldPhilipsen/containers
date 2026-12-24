@@ -9,6 +9,15 @@
   dependencyDashboard: {
     enabled: true,
   },
+  customDatasources: {
+    // FUTO publishes the number of the newest release and nothing else, for example: 29
+    'grayjay-desktop': {
+      defaultRegistryUrlTemplate: 'https://updater.grayjay.app/Apps/Grayjay.Desktop/VersionLast.json',
+      transformTemplates: [
+        '{"releases": [{"version": $string($)}]}',
+      ],
+    },
+  },
   customManagers: [
     {
       customType: 'regex',
@@ -51,6 +60,23 @@
       commitMessageTopic: '{{depName}}',
       semanticCommitScope: '{{parentDir}}',
       semanticCommitType: 'release',
+    },
+    {
+      description: [
+        'Grayjay Desktop: write the checksum of the new release into docker-bake.hcl',
+      ],
+      matchDatasources: [
+        'custom.grayjay-desktop',
+      ],
+      postUpgradeTasks: {
+        commands: [
+          'bash apps/grayjay-desktop/update-sha256.sh',
+        ],
+        fileFilters: [
+          'apps/grayjay-desktop/docker-bake.hcl',
+        ],
+        executionMode: 'branch',
+      },
     },
     {
       description: [
