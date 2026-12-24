@@ -5,15 +5,19 @@
 # a volume for the Wayland socket. WAYLAND_WAIT=0 stops the launcher from
 # waiting for a display on a DRM connector, which CI does not have.
 # The image is FROM scratch and has no shell, so the checks inside Grayjay's
-# container run from the weston image, in a container that joins its
-# network and process namespaces and mounts its /config volume.
+# container run from a tool image, in a container that joins its network
+# and process namespaces and mounts its /config volume.
 # The test also serves a small plugin from a container in Grayjay's network
 # namespace, and expects that grayjay-plugins installs it.
 # Docker adds no passwd entry for the user, as in a pod. Every wait has a
 # limit, so a hang fails the test.
 set -euo pipefail
 IMAGE="$1"
-WESTON="ghcr.io/m00nwtchr/weston:rolling@sha256:f4f38f6992c1dc855bd17f1cf913b85343ae3bd4d211618ab62304e0e20c6d09"
+# The compositor is the weston image of this repository, as in the pod.
+WESTON="ghcr.io/ronaldphilipsen/weston:14.0.2.1@sha256:110bfb3d22dd9a09fe80866ab70283d2759f1b4c5188a14fe0e39dac48a58480"
+# That image has no shell. The checks and the plugin server use busybox,
+# because they need a shell, wget and nc.
+TOOLS="docker.io/library/busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028"
 NAME="grayjay-desktop-test-$$"
 # The user of the weston image. Grayjay runs as the same user, as in the
 # pod, so that it can open the Wayland socket.
@@ -61,24 +65,29 @@ docker volume create "$NAME-run" >/dev/null
 docker volume create "$NAME-config" >/dev/null
 docker run --rm --user 0:0 --entrypoint /bin/chown \
     -v "$NAME-run:/run/xdg" -v "$NAME-config:/config" \
-    "$WESTON" "$RUN_AS" /run/xdg /config
+    "$TOOLS" "$RUN_AS" /run/xdg /config
+
+# has_display: the Wayland socket of weston exists.
+has_display() {
+    docker run --rm --user "$RUN_AS" -v "$NAME-run:/run/xdg" \
+        --entrypoint /bin/sh "$TOOLS" -c 'test -S /run/xdg/wayland-1'
+}
 
 start_weston() {
     docker run -d --name "$NAME-weston" --user "$RUN_AS" \
         -e XDG_RUNTIME_DIR=/run/xdg -v "$NAME-run:/run/xdg" \
-        --entrypoint /usr/bin/weston "$WESTON" \
-        --backend=headless-backend.so --shell=kiosk-shell.so --socket=wayland-1 \
+        "$WESTON" --backend=headless --shell=kiosk --socket=wayland-1 \
         --width=1920 --height=1080 --idle-time=0 >/dev/null
-    wait_for 20 docker exec "$NAME-weston" test -S /run/xdg/wayland-1 \
+    wait_for 20 has_display \
         || { docker logs "$NAME-weston" >&2; echo "weston did not start" >&2; exit 1; }
 }
 
-# probe <script>: run a shell script from the weston image inside the
+# probe <script>: run a shell script from the tool image inside the
 # namespaces of Grayjay's container, with its /config.
 probe() {
     docker run --rm --name "$NAME-probe" --user "$RUN_AS" \
         --network "container:$NAME" --pid "container:$NAME" \
-        -v "$NAME-config:/config" --entrypoint /bin/sh "$WESTON" -c "$1"
+        -v "$NAME-config:/config" --entrypoint /bin/sh "$TOOLS" -c "$1"
 }
 
 # Grayjay writes the port of its local web server when the server is up.
@@ -87,7 +96,7 @@ has_port() { probe 'test -s /config/Grayjay/port'; }
 answers() { probe 'wget -q -O /dev/null "http://127.0.0.1:$(cat /config/Grayjay/port)/web/index.html"'; }
 
 # A test plugin: its configuration on port 8081 and its script on 8082 of
-# Grayjay's loopback address. The weston image has nc and no web server, so
+# Grayjay's loopback address. The tool image has nc and no web server, so
 # each port answers every request with one file.
 PLUGIN_ID="5f0b6e5e-2c0f-4d53-9d0e-6a1f0c5b7a11"
 PLUGIN_URL="http://127.0.0.1:8081/SmokeConfig.json"
@@ -118,7 +127,7 @@ start_weston
 start_grayjay
 docker run -d --name "$NAME-plugin" --user "$RUN_AS" --network "container:$NAME" \
     -e "PLUGIN_ID=$PLUGIN_ID" -e "PLUGIN_URL=$PLUGIN_URL" \
-    --entrypoint /bin/sh "$WESTON" -c "$PLUGIN_SERVER" >/dev/null
+    --entrypoint /bin/sh "$TOOLS" -c "$PLUGIN_SERVER" >/dev/null
 
 wait_for 60 has_port || fail "Grayjay did not start its web server"
 wait_for 30 answers || fail "the web interface did not answer"
@@ -168,7 +177,7 @@ docker rm -f "$NAME-plugin" >/dev/null
 docker rm -f "$NAME" >/dev/null
 probe_volume() {
     docker run --rm --name "$NAME-probe" --user "$RUN_AS" -v "$NAME-config:/config" \
-        --entrypoint /bin/sh "$WESTON" -c "$1"
+        --entrypoint /bin/sh "$TOOLS" -c "$1"
 }
 probe_volume 'test -L /config/Grayjay/cef_cache/SingletonLock' \
     || fail "expected the lock of the killed Chromium in the profile"
