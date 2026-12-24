@@ -13,11 +13,11 @@ variable "APP" {
 // image without a new Grayjay version needs a new BUILD. VERSION, the image
 // tag, is UPSTREAM_VERSION.BUILD.
 variable "UPSTREAM_VERSION" {
-  default = "25"
+  default = "29"
 }
 
 variable "UPSTREAM_SHA256" {
-  default = "18ccf42faaa11f9752d7613ad89c3fe80c5afdf0402814221a0e166ea2e54e6b"
+  default = "a18c23ed5ead21876184cf9760ba306c8bf48f58b8ea47de084a6bd591f2cc5e"
 }
 
 variable "BUILD" {
