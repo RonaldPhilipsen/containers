@@ -61,7 +61,9 @@ cosign verify-attestation --key cosign.pub --type slsaprovenance1 \
     ghcr.io/ronaldphilipsen/db-bridge@sha256:<digest>
 ```
 
-Use `--type spdxjson` for the SBOM.
+Use `--type spdxjson` for the SBOM. An SBOM of more than 10 MB, such as the
+one of `vps-edge`, has no attestation of its own, because the public log refuses
+it. The signed image index holds it.
 
 Images released before the move to Forgejo also have a GitHub build
 provenance attestation.

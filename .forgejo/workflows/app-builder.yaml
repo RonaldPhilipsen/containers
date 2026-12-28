@@ -256,6 +256,7 @@ jobs:
       # private packages, so anyone can check when they were made.
       # Cosign uses the registry login of the push.
       - name: Sign And Attest Image
+        id: sign
         if: ${{ steps.decide.outputs.push == 'true' }}
         env:
           IMAGE: ${{ steps.image.outputs.name }}
@@ -266,8 +267,17 @@ jobs:
           cosign sign --yes --key env://COSIGN_PRIVATE_KEY "${IMAGE}@${DIGEST}"
           cosign attest --yes --key env://COSIGN_PRIVATE_KEY --type slsaprovenance1 \
               --predicate "${RUNNER_TEMP}/provenance.json" "${IMAGE}@${DIGEST}"
-          cosign attest --yes --key env://COSIGN_PRIVATE_KEY --type spdxjson \
-              --predicate "${RUNNER_TEMP}/sbom.json" "${IMAGE}@${DIGEST}"
+          # The public log refuses a very large SBOM with error 502. The list of
+          # a complete operating system is 41 MB. The image index holds the full
+          # SBOM too, and the signature above covers it.
+          if (( $(stat --format %s "${RUNNER_TEMP}/sbom.json") > 10000000 )); then
+              echo "::warning::The SBOM is too large for the public log. It is only in the signed image index."
+              echo "sbom=false" >> "$GITHUB_OUTPUT"
+          else
+              cosign attest --yes --key env://COSIGN_PRIVATE_KEY --type spdxjson \
+                  --predicate "${RUNNER_TEMP}/sbom.json" "${IMAGE}@${DIGEST}"
+              echo "sbom=true" >> "$GITHUB_OUTPUT"
+          fi
 
       # A wrong key or a broken upload must fail the release, not the first pull
       - name: Verify Signature And Attestations
@@ -275,10 +285,13 @@ jobs:
         env:
           IMAGE: ${{ steps.image.outputs.name }}
           DIGEST: ${{ steps.digest.outputs.digest }}
+          SBOM: ${{ steps.sign.outputs.sbom }}
         run: |
           cosign verify --key cosign.pub "${IMAGE}@${DIGEST}" > /dev/null
           cosign verify-attestation --key cosign.pub --type slsaprovenance1 "${IMAGE}@${DIGEST}" > /dev/null
-          cosign verify-attestation --key cosign.pub --type spdxjson "${IMAGE}@${DIGEST}" > /dev/null
+          if [[ "$SBOM" == true ]]; then
+              cosign verify-attestation --key cosign.pub --type spdxjson "${IMAGE}@${DIGEST}" > /dev/null
+          fi
 
       - name: Check Anonymous Pull
         if: ${{ steps.decide.outputs.push == 'true' }}
