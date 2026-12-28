@@ -1,0 +1,61 @@
+# Towonel (hub and edge) and Caddy in one container. Podman makes the unit
+# towonel.service from this file. test.sh reads this file too, and stops at a
+# line in [Container] that it does not know.
+
+[Unit]
+Description=Towonel and Caddy
+# Try to start again without a limit.
+StartLimitIntervalSec=0
+
+[Quadlet]
+# The default dependency is network-online.target. A network that does not
+# come up must not delay the boot. Towonel and Caddy start without a network.
+DefaultDependencies=false
+
+[Container]
+ContainerName=towonel
+# Renovate updates this line with its Quadlet manager.
+Image=git.ow-ops.eu/towonel/towonel-hub-caddy:1.16.0@sha256:76b41b56633ff14762d3b018d82803b25da1932269326e78adb9c5beb7561c2c
+# bootc downloads the image together with the system, into this storage.
+GlobalArgs=--storage-opt=additionalimagestore=/usr/lib/bootc/storage
+
+# After a stop signal, the edge can use 25 seconds to finish its connections.
+StopTimeout=30
+
+Network=host
+User=10001
+ReadOnly=true
+DropCapability=all
+AddCapability=NET_BIND_SERVICE
+NoNewPrivileges=true
+
+Volume=/var/lib/towonel:/data:Z
+Volume=/usr/share/vps-edge/Caddyfile:/etc/caddy/Caddyfile:ro
+
+# Settings of this one server, for example ACME_DIRECTORY. An empty
+# file is correct. tmpfiles.d makes it, because Podman needs the file.
+EnvironmentFile=/etc/vps-edge/towonel.env
+Environment=XDG_DATA_HOME=/data
+Environment=XDG_CONFIG_HOME=/data/config
+Environment=TOWONEL_HUB_PUBLIC_URL=https://hub.rphilipsen.nl
+Environment=TOWONEL_EDGE_ADVERTISED_ADDRESSES=edge.rphilipsen.nl:443
+Environment=TOWONEL_HUB_LISTEN_ADDR=127.0.0.1:8443
+Environment=TOWONEL_HUB_HEALTH_LISTEN_ADDR=127.0.0.1:9091
+Environment=TOWONEL_EDGE_HEALTH_LISTEN_ADDR=127.0.0.1:9090
+Environment=TOWONEL_HUB_TRUSTED_PROXIES=127.0.0.1/32
+# Send traces and logs to otelcol.service. Towonel also runs without it.
+Environment=OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+
+[Service]
+# The container stops if Towonel or Caddy stops, so this starts both again.
+Restart=always
+RestartSec=5
+# Podman downloads the image if the storage of bootc does not have it.
+TimeoutStartSec=300
+# Longer than StopTimeout, so that Podman always stops the container itself.
+TimeoutStopSec=60
+# 128 + 15: the exit code of the container after a normal stop (SIGTERM).
+SuccessExitStatus=143
+
+[Install]
+WantedBy=multi-user.target

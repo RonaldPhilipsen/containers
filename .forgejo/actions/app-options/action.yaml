@@ -1,7 +1,7 @@
 ---
 # yaml-language-server: $schema=https://json.schemastore.org/github-action.json
 name: App Options
-description: Takes an app and returns various fields from its docker-bake.hcl file
+description: Takes an app and returns various fields from its docker-bake.hcl and release.env files
 
 inputs:
   app:
@@ -18,6 +18,12 @@ outputs:
   version:
     description: Version
     value: ${{ steps.options.outputs.version }}
+  auto-version:
+    description: True if each release makes its own version
+    value: ${{ steps.options.outputs.auto-version }}
+  channel:
+    description: Tag that moves to each release, or empty
+    value: ${{ steps.options.outputs.channel }}
 
 runs:
   using: composite
@@ -26,6 +32,10 @@ runs:
       id: options
       shell: bash
       working-directory: ./apps/${{ inputs.app }}
+      env:
+        # The number of the run that a push or a person started, also in a
+        # called workflow. Forgejo has one counter for all runs of a repository.
+        RUN_NUMBER: ${{ github.run_number }}
       run: |
         PLATFORMS=$(\
             docker buildx bake image-all --print --progress=quiet \
@@ -40,6 +50,8 @@ runs:
                 | jq --raw-output '.[] | select(.name == "VERSION") | .value' \
         )
 
+        OPTIONS=$(../../.forgejo/scripts/release-options.sh . "$VERSION" "$RUN_NUMBER") || exit 1
+
         echo "platforms=${PLATFORMS}" >> "$GITHUB_OUTPUT"
         echo "source=${SOURCE}" >> "$GITHUB_OUTPUT"
-        echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+        echo "$OPTIONS" >> "$GITHUB_OUTPUT"

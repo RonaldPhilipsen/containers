@@ -1,0 +1,37 @@
+[Unit]
+Description=OpenTelemetry Collector (logs, metrics and traces to home)
+# Without a token, the unit does not start. That is not an error.
+ConditionFileNotEmpty=/etc/vps-edge/otlp-token
+# Try to start again without a limit.
+StartLimitIntervalSec=0
+# Towonel sends its logs to the collector. So the collector starts first and
+# stops last. Towonel does not wait until it is ready, and also starts
+# without it. The collector itself does not wait for the network.
+Before=towonel.service
+
+[Service]
+User=otelcol
+Group=otelcol
+# Read the journal
+SupplementaryGroups=systemd-journal
+ExecStart=/usr/bin/otelcol-contrib --config=/usr/share/vps-edge/otelcol.yaml
+# After a failure, remove damaged files of the queue and the position.
+ExecStopPost=/usr/libexec/otelcol-repair
+# otelcol-repair needs up to 40 seconds.
+TimeoutStopSec=90
+Restart=always
+RestartSec=5
+MemoryMax=256M
+CPUQuota=50%
+# The queue and the position in the journal
+StateDirectory=otelcol otelcol/queue otelcol/position
+StateDirectoryMode=0700
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+
+[Install]
+WantedBy=multi-user.target

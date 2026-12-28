@@ -51,6 +51,8 @@
       ],
       matchFileNames: [
         'apps/**',
+        // Its parent folder is not the name of the app. See the rule for vps-edge.
+        '!apps/vps-edge/rootfs/**',
       ],
       addLabels: [
         'app/{{parentDir}}',
@@ -129,6 +131,69 @@
         'https://git.erwanleboucher.dev/eleboucher/runner-k8s-plugin',
       ],
       automerge: false,
+    },
+    {
+      description: [
+        'Release Rules for the Quadlet files of vps-edge, which are deep in the folder of the app',
+      ],
+      matchFileNames: [
+        'apps/vps-edge/rootfs/**',
+      ],
+      addLabels: [
+        'app/vps-edge',
+      ],
+      additionalBranchPrefix: 'vps-edge-',
+      commitMessageExtra: '( {{currentVersion}} → {{newVersion}} )',
+      commitMessageTopic: '{{depName}}',
+      semanticCommitScope: 'vps-edge',
+      semanticCommitType: 'release',
+    },
+    {
+      description: [
+        'vps-edge: a person merges all updates, because the server installs each release by itself',
+        'Without a branch protection, Forgejo can merge before the tests end, so only Renovate merges here',
+      ],
+      matchFileNames: [
+        'apps/vps-edge/**',
+      ],
+      automerge: false,
+      platformAutomerge: false,
+      ignoreTests: false,
+    },
+    {
+      description: [
+        'vps-edge: update the Fedora base image each week',
+      ],
+      matchFileNames: [
+        'apps/vps-edge/**',
+      ],
+      matchPackageNames: [
+        'quay.io/fedora/fedora-bootc',
+      ],
+      schedule: [
+        '* 0-3 * * 1',
+      ],
+      // The registry also has a tag for the next Fedora version, which is still
+      // in development. For a new Fedora version, change three places together:
+      // the FROM line in apps/vps-edge/Dockerfile, VERSION in
+      // apps/vps-edge/docker-bake.hcl, and this line.
+      allowedVersions: '/^45$/',
+    },
+    {
+      description: [
+        'vps-edge: auto-merge a new build of the same Fedora release, after the tests pass',
+      ],
+      matchFileNames: [
+        'apps/vps-edge/**',
+      ],
+      matchPackageNames: [
+        'quay.io/fedora/fedora-bootc',
+      ],
+      matchUpdateTypes: [
+        'digest',
+      ],
+      automerge: true,
+      automergeType: 'pr',
     },
   ],
 }

@@ -1,0 +1,24 @@
+# The static network of the VPS. netcup has no DHCP for it. The file matches
+# only the MAC address of the VPS. Another machine uses DHCP, for example a
+# virtual machine for a test. NetworkManager ignores this file if other users
+# can read it, so the Dockerfile sets the mode.
+[connection]
+id=vps-edge
+type=ethernet
+
+[ethernet]
+mac-address=4A:67:6A:8B:E7:BA
+
+# The DNS servers are Quad9: a resolver in Switzerland that keeps no IP
+# addresses of its users.
+[ipv4]
+method=manual
+address1=159.195.20.131/22
+gateway=159.195.20.1
+dns=9.9.9.9;149.112.112.112;
+
+[ipv6]
+method=manual
+address1=2a0a:4cc0:c1:3c1d:4867:6aff:fe8b:e7ba/64
+gateway=fe80::1
+dns=2620:fe::fe;2620:fe::9;

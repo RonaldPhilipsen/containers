@@ -61,7 +61,7 @@ jobs:
           persist-credentials: false
 
       - name: Shellcheck
-        run: find apps -name '*.sh' -print0 | xargs -0 --no-run-if-empty shellcheck
+        run: find apps .forgejo -name '*.sh' -print0 | xargs -0 --no-run-if-empty shellcheck
 
   status:
     if: ${{ !cancelled() }}

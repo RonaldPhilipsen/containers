@@ -27,6 +27,13 @@ on:
         required: false
         default: false
 
+# Without this, a newer push to main cancels a release that still runs, and its
+# app gets no release. Now the runs wait, and the oldest one goes first. The
+# block must be here: Forgejo ignores it in a called workflow (app-builder.yaml).
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   changed:
     name: Get Changed Apps

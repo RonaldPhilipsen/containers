@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# otelcol.service starts this after the collector stops. A damaged file in its
+# storage stops the collector at each start. So this program finds such files
+# and removes them. The data in the queue is lost then, but the next start works.
+#
+# A trial start of the collector shows if the storage works. The trial uses its
+# own configuration: it opens no port, reads no token and sends nothing.
+set -euo pipefail
+
+state=/var/lib/otelcol
+
+# After a normal stop there is nothing to repair. A damaged file gives an exit
+# code. Another end, for example too much memory, has another cause.
+[ "${SERVICE_RESULT:-}" = exit-code ] || exit 0
+
+# An old folder is there if the server stopped during a trial.
+rm -rf "${state:?}"/trial.*
+empty=$(mktemp -d "$state/trial.XXXXXX")
+trap 'rm -rf "${empty:?}"' EXIT
+mkdir "$empty/queue" "$empty/position"
+
+# works <folder with queue> <folder with position>: a collector that still runs
+# after 10 seconds could open the files. "timeout" gives 124 then, or 137 if it
+# had to kill the program.
+works() {
+    local result=0
+    OTELCOL_QUEUE="$1/queue" OTELCOL_POSITION="$2/position" timeout --kill-after=5 10 \
+        otelcol-contrib --config=/usr/share/vps-edge/otelcol-trial.yaml >/dev/null 2>&1 || result=$?
+    [ "$result" = 124 ] || [ "$result" = 137 ]
+}
+
+# repair <name>
+repair() {
+    rm -rf "${state:?}/${1:?}"/*
+    echo "otelcol-repair: removed $state/$1, because a file in it was damaged"
+}
+
+if works "$state" "$state"; then
+    exit 0
+fi
+# With empty storage the trial must work. If not, the storage is not the cause.
+if ! works "$empty" "$empty"; then
+    echo "otelcol-repair: the collector does not start with empty storage either, so nothing is removed"
+    exit 0
+fi
+works "$state" "$empty" || repair queue
+works "$empty" "$state" || repair position

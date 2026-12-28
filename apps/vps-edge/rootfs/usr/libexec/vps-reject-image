@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Add the running system image to the list of bad images. vps-update does not
+# install an image in this list. greenboot starts this program if the boot
+# check fails. To allow an image again, remove its line from the list.
+set -euo pipefail
+
+rejected=/var/lib/vps-update/rejected
+
+digest=$(bootc status --format json | jq -er '.status.booted.image.imageDigest' 2>/dev/null) || digest=""
+if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "vps-reject-image: bootc status has no digest of the running image" >&2
+    exit 1
+fi
+
+# greenboot tries an image more than once, so the digest can be there already.
+if [ -e "$rejected" ] && grep -Fxq -- "$digest" "$rejected"; then
+    echo "vps-reject-image: image $digest is in the list already"
+    exit 0
+fi
+echo "$digest" >>"$rejected"
+echo "vps-reject-image: added image $digest to the list of bad images"

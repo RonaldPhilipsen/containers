@@ -1,0 +1,33 @@
+# Firewall of the VPS, for IPv4 and IPv6. nftables.service loads it through
+# /etc/sysconfig/nftables.conf.
+#
+# The next two lines remove the old table, so that a new load replaces it.
+# They do not touch the tables of other programs, for example Podman.
+table inet vps_edge
+delete table inet vps_edge
+
+table inet vps_edge {
+    chain input {
+        type filter hook input priority filter; policy drop;
+
+        iifname "lo" accept
+        ct state established,related accept
+        meta l4proto { icmp, ipv6-icmp } accept
+
+        # SSH. The firewall of netcup allows it only from the home address.
+        tcp dport 22 accept
+        # HTTPS
+        tcp dport 443 accept
+        # The tunnel of the Towonel agents (QUIC)
+        udp dport 51820 accept
+
+        # DHCP replies. A reply can come from another address than the
+        # request went to, so it is not always an established connection.
+        meta nfproto ipv4 udp sport 67 udp dport 68 accept
+        ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+    }
+}

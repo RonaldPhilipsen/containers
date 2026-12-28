@@ -1,0 +1,2 @@
+# admin has no password. The SSH key is the only way in.
+admin ALL=(ALL) NOPASSWD: ALL

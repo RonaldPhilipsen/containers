@@ -23,10 +23,6 @@ on:
         description: Release
         required: true
 
-concurrency:
-  group: ${{ inputs.release && format('app-builder-{0}', inputs.app) || format('app-builder-{0}-{1}', inputs.app, github.run_id) }}
-  cancel-in-progress: false
-
 jobs:
   build:
     name: Build
@@ -66,6 +62,15 @@ jobs:
         with:
           app: ${{ inputs.app }}
 
+      # Bake reads its variables from the environment. An app without an
+      # automatic version keeps the VERSION of its docker-bake.hcl.
+      - name: Set Automatic Version
+        if: ${{ steps.app-options.outputs.auto-version == 'true' }}
+        env:
+          AUTO_VERSION: ${{ steps.app-options.outputs.version }}
+        run: |
+          echo "VERSION=${AUTO_VERSION}" >> "$GITHUB_ENV"
+
       # Never overwrite a tag: if VERSION is already in GHCR, build and test only.
       - name: Check Existing Tag
         if: ${{ inputs.release }}
@@ -82,9 +87,21 @@ jobs:
           RELEASE: ${{ inputs.release }}
           EXISTS: ${{ steps.tag-check.outputs.exists }}
           VERSION: ${{ steps.app-options.outputs.version }}
+          AUTO_VERSION: ${{ steps.app-options.outputs.auto-version }}
+          CHANNEL: ${{ steps.app-options.outputs.channel }}
+          REF: ${{ github.ref }}
           IMAGE: ${{ steps.image.outputs.name }}
         run: |
-          if [[ "$RELEASE" == "true" && "$EXISTS" == "true" ]]; then
+          # A person can start a release by hand from any branch
+          if [[ "$RELEASE" == "true" && -n "$CHANNEL" && "$REF" != "refs/heads/main" ]]; then
+              echo "::error::The channel ${CHANNEL} of ${APP} moves only for a release from main."
+              exit 1
+          fi
+          if [[ "$RELEASE" == "true" && "$EXISTS" == "true" && "$AUTO_VERSION" == "true" ]]; then
+              # This run is a repeat. A green result would hide that it released nothing.
+              echo "::error::${IMAGE}:${VERSION} already exists. A repeated run cannot release. Start a new run of the Release workflow with release."
+              exit 1
+          elif [[ "$RELEASE" == "true" && "$EXISTS" == "true" ]]; then
               echo "::warning::${IMAGE}:${VERSION} already exists; not pushing. Bump VERSION in apps/${APP}/docker-bake.hcl to release."
               echo "push=false" >> "$GITHUB_OUTPUT"
           elif [[ "$RELEASE" == "true" ]]; then
@@ -103,7 +120,8 @@ jobs:
           images: |
             ${{ steps.image.outputs.name }}
           # One immutable version tag per release, no floating tags,
-          # so a release never moves an existing tag.
+          # so a release never moves an existing tag. The channel of an app
+          # (release.env) is the only exception, and a later step moves it.
           tags: |
             type=raw,value=${{ steps.app-options.outputs.version }},enable=${{ steps.decide.outputs.push == 'true' }}
             type=raw,value=sandbox,enable=${{ steps.decide.outputs.push != 'true' }}
@@ -126,6 +144,14 @@ jobs:
             *.tags=${{ inputs.app }}:ci-test
           source: ./apps/${{ inputs.app }}
           targets: image
+
+      # Also in a pull request, so that a wrong version does not reach main
+      - name: Test Version Of The System
+        if: ${{ steps.app-options.outputs.auto-version == 'true' }}
+        env:
+          VERSION: ${{ steps.app-options.outputs.version }}
+        run: |
+          .forgejo/scripts/test-os-release.sh "${APP}:ci-test" "$VERSION"
 
       - name: Run App Tests
         run: |
@@ -188,6 +214,16 @@ jobs:
           DIGEST=$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{ json . }}' | jq --raw-output '.manifest.digest')
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::bad digest '$DIGEST'"; exit 1; }
           echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      # For an app with a channel, before the signatures, so that an image that
+      # CI did not test gets none
+      - name: Test That The Tested Image Was Pushed
+        if: ${{ steps.decide.outputs.push == 'true' && steps.app-options.outputs.channel != '' }}
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: |
+          .forgejo/scripts/test-same-image.sh "${APP}:ci-test" "${IMAGE}@${DIGEST}"
 
       # Fulcio does not trust the OIDC issuer of Forgejo, so sign with a key
       - name: Install Cosign
@@ -259,6 +295,45 @@ jobs:
               "https://${REGISTRY}/v2/${REPOSITORY}/manifests/${DIGEST}" \
               || echo "::warning::${IMAGE}@${DIGEST} is not pullable without credentials (package is private?)"
 
+      # The next three steps are for an app with a channel (release.env). The
+      # order is important: the server installs what the channel points to. If
+      # a step before "Move Channel" fails, the channel stays where it is.
+      #
+      # The signature policy of containers/image, which bootc uses, does not
+      # accept the signature format of the step above. So sign the same digest
+      # again in the older format. --recursive also signs the image of each
+      # platform in the index, because skopeo and Podman check that one. The
+      # policy needs no transparency log, and the first signature is in it.
+      - name: Sign Image For The Server
+        if: ${{ steps.decide.outputs.push == 'true' && steps.app-options.outputs.channel != '' }}
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          cosign sign --yes --key env://COSIGN_PRIVATE_KEY --recursive \
+              --new-bundle-format=false --use-signing-config=false --tlog-upload=false \
+              "${IMAGE}@${DIGEST}"
+
+      - name: Test Signature As The Server
+        if: ${{ steps.decide.outputs.push == 'true' && steps.app-options.outputs.channel != '' }}
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: |
+          .forgejo/scripts/test-signature.sh "${APP}:ci-test" "${IMAGE}@${DIGEST}"
+
+      - name: Move Channel
+        if: ${{ steps.decide.outputs.push == 'true' && steps.app-options.outputs.channel != '' }}
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          VERSION: ${{ steps.app-options.outputs.version }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          CHANNEL: ${{ steps.app-options.outputs.channel }}
+        run: |
+          .forgejo/scripts/move-channel.sh "${APP}:ci-test" "$IMAGE" "$VERSION" "$DIGEST" "$CHANNEL"
+
       - name: Summary
         id: published
         env:
@@ -266,10 +341,14 @@ jobs:
           IMAGE: ${{ steps.image.outputs.name }}
           VERSION: ${{ steps.app-options.outputs.version }}
           DIGEST: ${{ steps.digest.outputs.digest }}
+          CHANNEL: ${{ steps.app-options.outputs.channel }}
         run: |
           echo "published=${PUSH}" >> "$GITHUB_OUTPUT"
           if [[ "$PUSH" == "true" ]]; then
               echo "Published \`${IMAGE}:${VERSION}@${DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
+              if [[ -n "$CHANNEL" ]]; then
+                  echo "Moved \`${IMAGE}:${CHANNEL}\` to it" >> "$GITHUB_STEP_SUMMARY"
+              fi
           else
               echo "Built and tested \`${APP}\` ${VERSION}; nothing pushed." >> "$GITHUB_STEP_SUMMARY"
           fi

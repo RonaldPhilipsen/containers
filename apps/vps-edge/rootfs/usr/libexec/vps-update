@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# Install a new system image and restart the server. The timer
+# bootc-fetch-apply-updates.timer starts this program each night.
+#
+# bootc alone would also install an image that already failed on this server.
+# So this program checks the image before the download, and again before the
+# restart. If an answer is missing or unknown, it does not restart.
+set -euo pipefail
+
+metrics=/var/lib/vps-edge/metrics
+# Images that failed the boot check, one digest on each line.
+rejected=/var/lib/vps-update/rejected
+# The last image for which this program restarted the server.
+attempted=/var/lib/vps-update/attempted
+
+fail() {
+    echo "vps-update: $1" >&2
+    exit 1
+}
+
+# write_metrics <file>: node-exporter must not see a file that is not complete.
+write_metrics() {
+    cat >"$metrics/$1.new"
+    chmod 0644 "$metrics/$1.new"
+    mv "$metrics/$1.new" "$metrics/$1"
+}
+
+# write_result <new|old> <0|1>: write a new success time or keep the old one,
+# and write if the image in the registry failed before.
+write_result() {
+    local file="$metrics/vps-update.prom" name=vps_update_last_success_timestamp_seconds time=""
+    if [ "$1" = new ]; then
+        time=$(date +%s)
+    elif [ -e "$file" ]; then
+        time=$(sed -n "s/^$name //p" "$file")
+    fi
+    {
+        if [ -n "$time" ]; then
+            echo "# HELP $name Last time that the newest image, or the last installed one, was running."
+            echo "# TYPE $name gauge"
+            echo "$name $time"
+        fi
+        echo "# HELP vps_update_rejected 1 if the image in the registry failed on this server before."
+        echo "# TYPE vps_update_rejected gauge"
+        echo "vps_update_rejected $2"
+    } | write_metrics vps-update.prom
+}
+
+is_digest() {
+    [[ "$1" =~ ^sha256:[0-9a-f]{64}$ ]]
+}
+
+# in_file <digest> <file>
+in_file() {
+    local result=0
+    [ -e "$2" ] || return 1
+    grep -Fxq -- "$1" "$2" || result=$?
+    [ "$result" -le 1 ] || fail "cannot read $2"
+    return "$result"
+}
+
+# is_bad <digest>: the image failed the boot check, or the server went back
+# from it. If a kernel does not start, nothing can add the image to the list.
+is_bad() {
+    in_file "$1" "$rejected" || [ "$1" = "$went_back_from" ]
+}
+
+# Any restart would start the waiting image.
+remove_waiting() {
+    echo "vps-update: removing image $waiting, which waits for a restart"
+    rpm-ostree cleanup --pending || fail "cannot remove the waiting image"
+    waiting=none
+}
+
+# stop_if_failed_before <digest>
+stop_if_failed_before() {
+    if is_bad "$1"; then
+        echo "vps-update: image $1 failed on this server before, so it is not installed"
+        write_result old 1
+        exit 0
+    fi
+    if in_file "$1" "$attempted"; then
+        fail "a restart did not install image $1, so there is no second attempt"
+    fi
+}
+
+# read_status <jq filter>: no output, a missing value and null are errors.
+read_status() {
+    jq -er "$1" <<<"$status" 2>/dev/null
+}
+
+# read_digest <booted|staged|rollback>: print the digest, or "none" if the
+# status says null.
+read_digest() {
+    local digest
+    digest=$(read_status ".status | if has(\"$1\") | not then null
+        elif .$1 == null then \"none\" else .$1.image.imageDigest | select(. != \"none\") end") \
+        || fail "bootc status has no digest of the image: $1"
+    [ "$digest" = none ] || is_digest "$digest" \
+        || fail "bootc status has a wrong digest of the image: $1"
+    echo "$digest"
+}
+
+status=$(bootc status --format json) || fail "bootc status failed"
+running=$(read_digest booted)
+[ "$running" != none ] || fail "bootc status has no running image"
+waiting=$(read_digest staged)
+previous=$(read_digest rollback)
+image=$(read_status '.status.booted.image.image | select(.transport == "registry").image') \
+    || fail "bootc status has no registry name of the running image"
+
+if created=$(read_status '.status.booted.image.timestamp') && created=$(date -d "$created" +%s); then
+    write_metrics vps-image.prom <<EOF
+# HELP vps_image_created_timestamp_seconds Build time of the system image that ran at the last search for an update.
+# TYPE vps_image_created_timestamp_seconds gauge
+vps_image_created_timestamp_seconds $created
+EOF
+else
+    echo "vps-update: the running image has no build time" >&2
+    rm -f "$metrics/vps-image.prom"
+fi
+
+# The image that bootc downloaded last. bootc status does not show it, so read
+# it from the storage of bootc. After a rollback, it is the previous image.
+name=${image//_/__}
+name=${name//:/_3A_}
+name=${name//./_2E_}
+downloaded=$(ostree --repo=/ostree/repo show --print-metadata-key=ostree.manifest-digest \
+    "ostree/container/image/docker_3A__2F__2F_$name") || downloaded=""
+downloaded=${downloaded//\'/}
+went_back_from=""
+if [ "$downloaded" = "$previous" ] && [ "$downloaded" != "$running" ]; then
+    went_back_from=$previous
+fi
+
+if [ "$waiting" != none ] && { is_bad "$waiting" || in_file "$waiting" "$attempted"; }; then
+    remove_waiting
+fi
+
+# This downloads only the description of the image. It fails without a
+# correct signature too, because of /etc/containers/policy.json.
+answer=$(timeout 10m bootc upgrade --check) || fail "cannot get the update information"
+echo "$answer"
+if [[ "$answer" == "No changes in: "* ]]; then
+    newest=$downloaded
+else
+    newest=$(sed -n 's/^  Digest: //p' <<<"$answer")
+fi
+is_digest "$newest" || fail "cannot find the digest of the image in the registry"
+
+if [ "$newest" = "$running" ]; then
+    echo "vps-update: the newest image is running"
+    write_result new 0
+    exit 0
+fi
+stop_if_failed_before "$newest"
+
+echo "vps-update: downloading image $newest"
+timeout 1h bootc upgrade || fail "cannot download image $newest"
+
+# The registry can have another image since the check, so look at the image
+# that really waits for the restart.
+status=$(bootc status --format json) || fail "bootc status failed after the download"
+waiting=$(read_digest staged)
+[ "$waiting" != none ] || fail "bootc did not prepare an image for the restart"
+digest=$waiting
+if is_bad "$digest" || in_file "$digest" "$attempted"; then
+    remove_waiting
+fi
+stop_if_failed_before "$digest"
+
+# A success time that is new here is only for the last update: its image is
+# running now. Nobody knows yet if this restart installs the next one.
+result=old
+if in_file "$running" "$attempted"; then
+    result=new
+fi
+
+# This can fail, for example if the disk is full. So it comes before the
+# attempt, because without a restart there was no attempt.
+write_result "$result" 0
+
+# If the restart does not install the image, this file prevents a restart each
+# night. It must be on the disk before the restart.
+echo "$digest" >"$attempted.new"
+sync "$attempted.new"
+mv "$attempted.new" "$attempted"
+sync "$(dirname "$attempted")"
+
+echo "vps-update: restarting the server to install image $digest"
+if ! systemctl reboot; then
+    rm -f "$attempted"
+    fail "cannot restart the server"
+fi

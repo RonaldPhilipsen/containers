@@ -17,6 +17,7 @@ scaled down for a personal repository.
 | [jellyfin-desktop](apps/jellyfin-desktop) | `ghcr.io/ronaldphilipsen/jellyfin-desktop` | [Jellyfin Desktop](https://github.com/jellyfin/jellyfin-desktop) built from source on Debian trixie and pruned onto `scratch` (no shell, the [kiosk launcher](https://git.rphilipsen.nl/ronald245/kiosk-launcher) is PID 1, supervises the client, sets the server and the HDMI audio output, and sends OpenTelemetry metrics and traces), as a Wayland client for a kiosk compositor (weston kiosk-shell) |
 | [runner-k8s-plugin](apps/runner-k8s-plugin) | `ghcr.io/ronaldphilipsen/runner-k8s-plugin` | [Plugin](https://git.erwanleboucher.dev/eleboucher/runner-k8s-plugin) that runs the jobs of a Forgejo runner as Kubernetes pods, built from a reviewed commit on distroless `static`. The source is modified: [patches](apps/runner-k8s-plugin/patches) keep the environment of a job out of the Kubernetes API request URL. Runs as user 1000. GPL-3.0-or-later |
 | [vchord](apps/vchord) | `ghcr.io/ronaldphilipsen/vchord` | [VectorChord](https://github.com/pgsty/vchord) from the pgsty fork as a CloudNativePG image-volume extension (`lib/`, `share/extension/`, `licenses/` on `scratch`). The tag is `<vchord>-<PostgreSQL major>-<Debian release>`, for example `1.5.0-18-trixie`. Use it with `ghcr.io/cloudnative-pg/pgvector` for the same major and release |
+| [vps-edge](apps/vps-edge) | `ghcr.io/ronaldphilipsen/vps-edge` | A complete operating system, not an application container: [Fedora bootc](https://docs.fedoraproject.org/en-US/bootc/) with [Towonel](https://git.ow-ops.eu/towonel) and Caddy, for the one public server of the author. The names, the network and the SSH key in it are those of that server, so it is not useful on another one. The tag is `<Fedora release>.<workflow run>`, for example `45.120`. See [vps-edge](#vps-edge) |
 | [weston](apps/weston) | `ghcr.io/ronaldphilipsen/weston` | [weston](https://gitlab.freedesktop.org/wayland/weston) and [seatd](https://sr.ht/~kennylevinsen/seatd/) from Debian trixie for a kiosk pod, on `scratch` (no shell): only the two programs, the kiosk shell, the DRM and headless backends, the GL renderer, the Mesa drivers and the libraries that these load. The [kiosk launcher](https://git.rphilipsen.nl/ronald245/kiosk-launcher) is PID 1 and starts weston again when the displays change, because a container gets no hotplug events. The tag is `<weston version>.<build>`, for example `14.0.2.1` |
 
 ## Layout
@@ -26,12 +27,15 @@ apps/<app>/
   Dockerfile        # the image
   docker-bake.hcl   # APP, VERSION, SOURCE, platforms
   test.sh           # optional smoke test: test.sh <image>
+  release.env       # optional release options: AUTO_VERSION=true, CHANNEL=stable
 ```
 
 ## Tags
 
 Each release pushes one tag: the `VERSION` from `apps/<app>/docker-bake.hcl`.
-There are no floating tags (`latest`, `rolling`, `1`, `1.1`).
+There are no floating tags (`latest`, `rolling`, `1`, `1.1`). The exception is
+[vps-edge](#vps-edge): CI makes its version, an existing version is an error,
+and it has the tag `stable`.
 
 CI never overwrites a tag. Before it pushes, CI lists the tags in GHCR. If
 `VERSION` already exists, CI builds and tests the image but does not push it,
@@ -77,6 +81,44 @@ provenance attestation.
 To build again by hand, run the `Release` workflow with `workflow_dispatch`
 (`app`, `release`, `no-cache`).
 
+## vps-edge
+
+The server follows the tag `stable`. Each night at 04:00 (Europe/Amsterdam) it
+installs the image behind that tag and restarts, if the image is new and has a
+signature of the key [`cosign.pub`](cosign.pub). If the new system fails its
+boot check, the server goes back to the old one and does not try that image
+again.
+
+`apps/vps-edge/release.env` turns on two options for this app only. The file is
+data, and CI stops at a line that it does not know:
+
+- `AUTO_VERSION=true`: the version is the first part of `VERSION` and the number
+  of the workflow run. So each merge to `main` that changes the app is a
+  release. CI stops, also in a pull request, if the first part is not the
+  Fedora release in the image.
+- `CHANNEL=stable`: after the push, CI makes sure that the image has the layers
+  of the tested one. It signs the digest again in the format that bootc
+  accepts, and opens the image with the signature policy of the image itself.
+  Only then does it move `stable`. If a step before the move fails, or if a newer
+  version exists, `stable` stays where it is. If the move itself fails, `stable`
+  possibly moved, and the error says so.
+
+A repeated run cannot release, because its version exists already. Start a new
+run of the `Release` workflow on `main` with `app: vps-edge` and `release`.
+
+To go back to an older release, move the tag by hand. The next release moves it
+forward again:
+
+```sh
+docker buildx imagetools create --tag ghcr.io/ronaldphilipsen/vps-edge:stable \
+    ghcr.io/ronaldphilipsen/vps-edge@sha256:<digest of the older release>
+```
+
+To install the server, make a disk image with
+`apps/vps-edge/vm/run.sh disk ghcr.io/ronaldphilipsen/vps-edge:stable <file.qcow2>`
+and write it to the disk of the server. This needs only rootless Podman and
+KVM. `apps/vps-edge/scripts/keys.sh` saves and restores the keys of Towonel.
+
 ## Workflows
 
 - `release.yaml`: on push to `main` (paths `apps/**`) or by hand. Finds changed
@@ -86,7 +128,8 @@ To build again by hand, run the `Release` workflow with `workflow_dispatch`
 - `app-builder.yaml`: reusable. It reads `docker-bake.hcl`, checks the tag,
   builds the image with `docker buildx bake`, and runs `test.sh`. On a release,
   if the tag is new, it pushes the image with its provenance and SBOM, signs
-  and attests its digest, and verifies the signature and the attestations.
+  and attests its digest, and verifies the signature and the attestations. For
+  an app with `release.env`, it also moves the channel tag.
 
 ## Renovate
 
@@ -104,6 +147,12 @@ commit of the new tag. Review the source between the two commits first, and then
 update `UPSTREAM_COMMIT` in the same pull request. The build also fails if a file in
 `apps/runner-k8s-plugin/patches` does not apply to the new source. Update the patch
 then, or remove it if upstream has fixed the problem.
+
+For vps-edge, Renovate looks for a new build of the Fedora base image each
+Monday, and merges it after the tests pass. Updates of Towonel and the
+OpenTelemetry collector wait for a person. Renovate does not propose a new
+Fedora release. For that, change the `FROM` line in the Dockerfile, the first
+part of `VERSION`, and `allowedVersions` in `.renovaterc.json5` together.
 
 ## Local build
 

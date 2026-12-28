@@ -1,0 +1,5 @@
+# cosign keeps the signature next to the image in the registry. The build
+# writes the value of IMAGE_REF here and in policy.json.
+docker:
+  "@IMAGE_REF@":
+    use-sigstore-attachments: true

@@ -1,0 +1,12 @@
+# Only for the installer VM, see run.sh. It is the only unit of that VM that
+# starts, next to the basic units.
+[Unit]
+Requires=basic.target NetworkManager.service
+After=basic.target NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/vm-install
+ExecStopPost=/usr/bin/systemctl poweroff --force
+StandardOutput=journal+console
+StandardError=journal+console

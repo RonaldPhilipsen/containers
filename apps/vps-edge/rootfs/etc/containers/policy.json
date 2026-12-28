@@ -1,0 +1,18 @@
+{
+    "default": [{"type": "reject"}],
+    "transports": {
+        "docker": {
+            "@IMAGE_REF@": [
+                {
+                    "type": "sigstoreSigned",
+                    "keyPath": "/usr/share/vps-edge/cosign.pub",
+                    "signedIdentity": {"type": "matchRepository"}
+                }
+            ],
+            "git.ow-ops.eu/towonel/towonel-hub-caddy": [{"type": "insecureAcceptAnything"}]
+        },
+        "containers-storage": {
+            "": [{"type": "insecureAcceptAnything"}]
+        }
+    }
+}

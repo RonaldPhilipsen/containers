@@ -1,0 +1,44 @@
+# otelcol-repair uses this to see if the collector can open its storage. The
+# files have the names of the receiver and the exporter, so those two must have
+# the same names here as in otelcol.yaml.
+
+extensions:
+  file_storage/queue:
+    directory: ${env:OTELCOL_QUEUE}
+  file_storage/position:
+    directory: ${env:OTELCOL_POSITION}
+
+receivers:
+  # No line has this unit, so the position does not change.
+  journald:
+    units: [otelcol-trial-without-lines.service]
+    storage: file_storage/position
+  nop: {}
+
+exporters:
+  # Nothing listens on this port. The data stays in the queue.
+  otlp_http:
+    endpoint: http://127.0.0.1:1
+    retry_on_failure:
+      max_elapsed_time: 0
+    sending_queue:
+      storage: file_storage/queue
+      num_consumers: 1
+
+service:
+  extensions:
+    - file_storage/queue
+    - file_storage/position
+  pipelines:
+    logs:
+      receivers: [journald]
+      exporters: [otlp_http]
+    metrics:
+      receivers: [nop]
+      exporters: [otlp_http]
+    traces:
+      receivers: [nop]
+      exporters: [otlp_http]
+  telemetry:
+    metrics:
+      level: none

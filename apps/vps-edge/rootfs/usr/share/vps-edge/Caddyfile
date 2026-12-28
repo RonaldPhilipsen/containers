@@ -1,0 +1,73 @@
+# Caddy listens on TCP port 443. It keeps the hub name for itself and sends
+# all other names to the edge of Towonel, which does not decrypt them.
+{
+	admin off
+	https_port 8444
+	auto_https disable_redirects
+	# Without a limit, Caddy waits for open requests before it stops. Then the
+	# container does not stop if only Towonel stops.
+	grace_period 5s
+
+	servers 127.0.0.1:8444 {
+		protocols h1 h2
+		listener_wrappers {
+			proxy_protocol {
+				allow 127.0.0.1/32
+			}
+			tls
+		}
+	}
+
+	layer4 {
+		:443 {
+			@hub tls sni hub.rphilipsen.nl
+			route @hub {
+				proxy {
+					upstream 127.0.0.1:8444
+					proxy_protocol v2
+				}
+			}
+			@tls tls
+			route @tls {
+				proxy {
+					upstream 127.0.0.1:4443
+					proxy_protocol v2
+				}
+			}
+		}
+	}
+}
+
+# This snippet uses only its first argument. An empty variable gives no
+# argument, so then the default value is the first argument.
+
+(certificate) {
+	tls {
+		issuer acme {
+			dir {args[0]}
+			disable_http_challenge
+		}
+	}
+}
+
+https://hub.rphilipsen.nl {
+	bind 127.0.0.1
+	import certificate {$ACME_DIRECTORY} https://acme-v02.api.letsencrypt.org/directory
+
+	# These matchers compare the original URI, because the hub gets it unchanged.
+	# The matcher "path" and the placeholder {path} decode it first. Then a
+	# path with %2F or "/../" could pass here and be another path for the hub.
+	@health vars_regexp {uri} ^/v1/health(\?.*)?$
+	handle @health {
+		reverse_proxy 127.0.0.1:8443
+	}
+
+	@agent vars_regexp {uri} ^/v1/(bootstrap|agent/refresh|entries|tenants/[0-9a-f]+/entries)(\?.*)?$
+	handle @agent {
+		reverse_proxy 127.0.0.1:8443
+	}
+
+	handle {
+		respond 404
+	}
+}

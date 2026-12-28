@@ -1,0 +1,205 @@
+# The OpenTelemetry collector of this server. It sends the logs, metrics and
+# traces to the collector at home. That one hides secrets in the data and adds
+# the name of the cluster. The token is in a file. Never put a secret here.
+
+extensions:
+  # Sends "Authorization: Bearer <token>". The extension watches the file.
+  bearertokenauth:
+    filename: /etc/vps-edge/otlp-token
+  # One file for each queue. The limit is for each file, so the three queues
+  # use 1 GB at most. otelcol-repair removes a damaged file. With fsync, a power
+  # failure does not damage the files.
+  file_storage/queue:
+    directory: /var/lib/otelcol/queue
+    max_size: 333000000
+    fsync: true
+  # The position in the journal. It changes with each line, so fsync is too
+  # slow for it.
+  file_storage/position:
+    directory: /var/lib/otelcol/position
+
+receivers:
+  journald:
+    priority: info
+    # Only for the first start. After that, the position is on the disk.
+    start_at: end
+    storage: file_storage/position
+    # Without this, journalctl gives only the lines since the last boot. The
+    # lines that nobody read before a restart of the server would be lost.
+    merge: true
+    # If the queue is full, wait and try again, without a time limit. The
+    # journal keeps the lines in that time.
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 0
+
+  prometheus:
+    config:
+      global:
+        scrape_interval: 60s
+      scrape_configs:
+        - job_name: towonel-edge
+          static_configs:
+            - targets: [127.0.0.1:9090]
+        - job_name: towonel-hub
+          static_configs:
+            - targets: [127.0.0.1:9091]
+        # The dashboard and the alerts for nodes read these series, and
+        # vps-update writes the vps_ series. The state of a systemd unit is one
+        # series for each possible state, so keep only the failed state.
+        # transform/node sets the job and the instance.
+        - job_name: node
+          static_configs:
+            - targets: [127.0.0.1:9100]
+          metric_relabel_configs:
+            - source_labels: [__name__]
+              regex: (node|vps)_.*
+              action: keep
+            - source_labels: [__name__, state]
+              regex: node_systemd_unit_state;(activating|active|deactivating|inactive)
+              action: drop
+        # The collector watches itself: the failures of the exporter and the
+        # receivers, and the size and the capacity of the queues.
+        - job_name: otelcol
+          static_configs:
+            - targets: [127.0.0.1:8888]
+          metric_relabel_configs:
+            - source_labels: [__name__]
+              regex: otelcol_exporter_.*failed.*|otelcol_receiver_(refused|failed)_.*|otelcol_exporter_queue_(size|capacity)
+              action: keep
+
+  # Traces and logs of Towonel. Only on the loopback address.
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+processors:
+  # Drop two kinds of lines from the journal:
+  # - The lines of the collector itself. If it cannot send data, each failure
+  #   writes a line, which would fail again. The lines of otelcol-repair stay.
+  # - The JSON lines of Towonel, because Towonel also sends them itself. The
+  #   lines of Caddy start with the level, so they stay.
+  filter/journal:
+    error_mode: ignore
+    logs:
+      log_record:
+        - IsMap(log.body) and log.body["_SYSTEMD_UNIT"] == "otelcol.service" and log.body["SYSLOG_IDENTIFIER"] == "otelcol-contrib"
+        - IsMap(log.body) and log.body["_SYSTEMD_UNIT"] == "towonel.service" and IsMatch(log.body["MESSAGE"], "^\\{\"timestamp\":")
+  # The journal receiver puts the whole entry in the body. Keep the text as the
+  # body, keep a few fields as attributes, and set the severity from the syslog
+  # priority. An entry without a text message keeps the full entry as the body.
+  # All lines of Caddy have the priority "error", because Caddy writes to the
+  # standard error, so use the level in the line.
+  # The body statement must be the last, because the others read the entry.
+  transform/journal:
+    error_mode: ignore
+    log_statements:
+      - set(log.attributes["syslog.identifier"], log.body["SYSLOG_IDENTIFIER"]) where IsMap(log.body) and log.body["SYSLOG_IDENTIFIER"] != nil
+      - set(log.attributes["systemd.unit"], log.body["_SYSTEMD_UNIT"]) where IsMap(log.body) and log.body["_SYSTEMD_UNIT"] != nil
+      - set(log.attributes["process.pid"], Int(log.body["_PID"])) where IsMap(log.body) and log.body["_PID"] != nil
+      - set(log.severity_number, SEVERITY_NUMBER_FATAL) where IsMap(log.body) and (log.body["PRIORITY"] == "0" or log.body["PRIORITY"] == "1")
+      - set(log.severity_number, SEVERITY_NUMBER_ERROR2) where IsMap(log.body) and log.body["PRIORITY"] == "2"
+      - set(log.severity_number, SEVERITY_NUMBER_ERROR) where IsMap(log.body) and log.body["PRIORITY"] == "3"
+      - set(log.severity_number, SEVERITY_NUMBER_WARN) where IsMap(log.body) and log.body["PRIORITY"] == "4"
+      - set(log.severity_number, SEVERITY_NUMBER_INFO2) where IsMap(log.body) and log.body["PRIORITY"] == "5"
+      - set(log.severity_number, SEVERITY_NUMBER_INFO) where IsMap(log.body) and log.body["PRIORITY"] == "6"
+      - set(log.severity_number, SEVERITY_NUMBER_INFO) where IsMap(log.body) and log.body["_SYSTEMD_UNIT"] == "towonel.service" and IsMatch(log.body["MESSAGE"], "^\\{\"level\":\"info\"")
+      - set(log.severity_number, SEVERITY_NUMBER_WARN) where IsMap(log.body) and log.body["_SYSTEMD_UNIT"] == "towonel.service" and IsMatch(log.body["MESSAGE"], "^\\{\"level\":\"warn\"")
+      - set(log.body, log.body["MESSAGE"]) where IsMap(log.body) and IsString(log.body["MESSAGE"])
+  # The receiver turns the job and the instance into resource attributes. The
+  # dashboard and the alerts for nodes need the labels, with the same job as the
+  # node exporter in the cluster.
+  transform/node:
+    error_mode: ignore
+    metric_statements:
+      - set(datapoint.attributes["job"], "node-exporter") where resource.attributes["service.name"] == "node"
+      - set(datapoint.attributes["instance"], "vps-edge") where resource.attributes["service.name"] == "node"
+  # The unit stops the collector at 256M
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 200
+    spike_limit_mib: 40
+  resource:
+    attributes:
+      - key: host.name
+        value: vps-edge
+        action: upsert
+      - key: service.namespace
+        value: vps-edge
+        action: upsert
+
+exporters:
+  otlp_http:
+    endpoint: https://otlp.rphilipsen.nl
+    compression: gzip
+    auth:
+      authenticator: bearertokenauth
+    # Try again without a time limit. The size of the queue is the limit. This
+    # works for a connection error and the status 429, 502, 503 and 504. After
+    # another status, the exporter drops the data. While Cloudflare is before
+    # the address at home, it gives 530 if home is down, so that data is lost.
+    # This ends when the address points to this server.
+    retry_on_failure:
+      max_elapsed_time: 0
+    # Logs, metrics and traces each have a queue of 130 MB on the disk, which
+    # is about 11 hours of metrics. A full queue refuses new metrics and traces.
+    # The file needs much more space than the data. If the file is full before
+    # the queue, the collector drops data without a message. So this is 40
+    # percent of max_size.
+    sending_queue:
+      storage: file_storage/queue
+      sizer: bytes
+      queue_size: 130000000
+      # Each consumer keeps one batch in memory while it tries again.
+      num_consumers: 2
+      batch:
+        flush_timeout: 1s
+        min_size: 1000000
+        max_size: 2000000
+
+service:
+  extensions:
+    - bearertokenauth
+    - file_storage/queue
+    - file_storage/position
+  pipelines:
+    logs:
+      receivers:
+        - journald
+        - otlp
+      processors:
+        - filter/journal
+        - memory_limiter
+        - transform/journal
+        - resource
+      exporters:
+        - otlp_http
+    metrics:
+      receivers:
+        - prometheus
+      processors:
+        - memory_limiter
+        - transform/node
+        - resource
+      exporters:
+        - otlp_http
+    traces:
+      receivers:
+        - otlp
+      processors:
+        - memory_limiter
+        - resource
+      exporters:
+        - otlp_http
+  telemetry:
+    logs:
+      level: warn
+    # Only for the job otelcol above, on the loopback address
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
