@@ -2,19 +2,35 @@
 # greenboot-healthcheck.service runs this before greenboot.
 #
 # Before the restart into a new image, greenboot writes the digest of that image
-# into greenboot_next_deployment_id. If another image starts, greenboot thinks
-# that the new one failed, and runs "bootc rollback". That is wrong if ostree
-# could not install the new image during the shutdown: the server then still has
-# its good image, and "bootc rollback" selects an older one for the next restart.
-# So remove the variable if the server does not have the new image.
+# into greenboot_next_deployment_id. To go back to the old image, greenboot runs
+# "bootc rollback" and then removes the variable. "bootc rollback" changes the
+# order of the two images, so a second one selects the new image again. This
+# program prevents a rollback that is wrong:
+#   - Another image runs, and it is also the first one for the next restart.
+#     Either ostree could not install the new image during the shutdown, or the
+#     power failed after the rollback. So remove the variable.
+#   - The new image runs, but the old one is the first one for the next restart.
+#     The power failed after the rollback, and GRUB started the second image. So
+#     make the new image the first one again. Then greenboot checks it again, and
+#     its rollback selects the old image.
+# If GRUB started the old image because the new one does not start, the new one is
+# still the first one. Then greenboot must do its rollback, so change nothing.
 set -euo pipefail
 name=greenboot_next_deployment_id
 next=$(grub2-editenv /boot/grub2/grubenv list | sed -n "s/^$name=//p")
 [ -n "$next" ] || exit 0
 status=$(bootc status --format json)
-known=$(jq -er '.status.booted.image.imageDigest,
-    (.status.rollback, .status.staged | .image.imageDigest // empty)' <<<"$status")
-if ! grep -Fxq -- "$next" <<<"$known"; then
-    echo "vps-check-install: ostree did not install image $next"
+running=$(jq -er '.status.booted.image.imageDigest' <<<"$status")
+# "true" if the next restart starts the image "rollback", and not the running one
+queued=$(jq -r '.status.rollbackQueued | booleans' <<<"$status")
+[ -n "$queued" ] || { echo "vps-check-install: bootc status has no rollbackQueued" >&2; exit 1; }
+
+if [ "$running" = "$next" ]; then
+    if [ "$queued" = true ]; then
+        echo "vps-check-install: a rollback from image $next did not end, so check it again"
+        bootc rollback
+    fi
+elif [ "$queued" = false ]; then
+    echo "vps-check-install: the server does not use image $next, so there is no rollback"
     /usr/libexec/vps-grubenv unset "$name"
 fi

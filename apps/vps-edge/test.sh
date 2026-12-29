@@ -356,10 +356,13 @@ case "$*" in
     'upgrade --check') answer=check ;;
     upgrade)
         answer=upgrade
+        [ ! -e /boot/grub2/grubenv ] || cp /boot/grub2/grubenv /tmp/state/grubenv-at-download
         # A download changes the next answer of bootc status.
         if [ -e /tmp/state/status-after-upgrade ]; then
             mv /tmp/state/status-after-upgrade /tmp/state/status
         fi ;;
+    # vps-check-install uses this one. It prints nothing here.
+    rollback) exit 0 ;;
     *) echo "unexpected: bootc $*" >&2; exit 99 ;;
 esac
 cat "/tmp/state/$answer"
@@ -414,13 +417,15 @@ deployment() {
 }
 
 # status <staged> <booted> <rollback> [digest of cachedUpdate of booted]
+# queued=true means that the next restart starts the image "rollback".
+queued=false
 status() {
     jq -n --argjson staged "$(deployment "$1")" --argjson booted "$(deployment "$2" "${4:-}")" \
-        --argjson rollback "$(deployment "$3")" '
+        --argjson rollback "$(deployment "$3")" --argjson queued "$queued" '
         {apiVersion: "org.containers.bootc/v1", kind: "BootcHost", metadata: {name: "host"},
          spec: {image: $booted.image.image, bootOrder: "default"},
          status: {staged: $staged, booted: $booted, rollback: $rollback,
-                  rollbackQueued: false, type: "bootcHost"}}' | answer status 0
+                  rollbackQueued: $queued, type: "bootcHost"}}' | answer status 0
 }
 SCRIPT
 )
@@ -436,6 +441,9 @@ metrics=/var/lib/vps-edge/metrics
 cat >/tmp/stubs/rpm-ostree <<'STUB'
 #!/bin/bash
 echo "rpm-ostree $*" >>/tmp/state/calls
+[ "$(cat /tmp/state/cleanup.exit)" = 0 ] || exit 1
+jq '.status.staged = null' /tmp/state/status >/tmp/state/status.new || exit 0
+mv /tmp/state/status.new /tmp/state/status
 STUB
 cat >/tmp/stubs/systemctl <<'STUB'
 #!/bin/bash
@@ -492,6 +500,7 @@ case_of() {
     answer upgrade 0 </dev/null
     echo 0 >/tmp/state/restart.exit
     echo 0 >/tmp/state/remount.exit
+    echo 0 >/tmp/state/cleanup.exit
     echo boot_success=1 >/boot/grub2/grubenv
 }
 
@@ -532,6 +541,13 @@ expect() {
     [ "$(metric vps_update_rejected)" = "$4" ] || wrong "vps_update_rejected is not $4"
     [ -z "${5:-}" ] || removals=1
     [ "$(count 'rpm-ostree cleanup --pending')" = "$removals" ] || wrong "not $removals removals"
+    # At no time can an image wait for a restart that GRUB does not count.
+    if [ "$(count 'bootc upgrade')" != 0 ]; then
+        [ "$(cat /tmp/state/grubenv-at-download)" = $'boot_success=1\nboot_counter=2' ] \
+            || wrong 'GRUB does not count at the time of the download'
+        [ "$1 $2" = 'ok restart' ] || ! jq -e '.status.staged' /tmp/state/status >/dev/null \
+            || wrong 'an image still waits for a restart'
+    fi
     # Only files that node-exporter can read. No part of a file stays there.
     [ -z "$(find "$metrics" -type f ! \( -name '*.prom' -perm 0644 \))" ] || wrong "a file in $metrics"
 }
@@ -650,15 +666,17 @@ downloads 1
 case_of 'the status is wrong after the download'
 new_image "$newest"
 echo '{}' >/tmp/state/status-after-upgrade
-expect error keep old 0
+expect error keep old 0 removed
 
 case_of 'the restart command fails'
 new_image "$newest"
 download_gives "$newest" "$running" ''
 echo 1 >/tmp/state/restart.exit
-expect error restart old 0
+expect error restart old 0 removed
+[ ! -e "$attempted" ] || wrong 'there is an attempt'
 night 'the night after a restart command that failed'
 echo 0 >/tmp/state/restart.exit
+download_gives "$newest" "$running" ''
 expect ok restart old 0
 
 case_of '/boot cannot be writable'
@@ -667,9 +685,11 @@ download_gives "$newest" "$running" ''
 echo 1 >/tmp/state/remount.exit
 expect error keep old 0
 grep -F 'cannot write to /boot' /tmp/output >/dev/null || wrong 'another message'
+downloads 0
 [ ! -e "$attempted" ] || wrong 'there is an attempt'
 night 'the night after /boot was not writable'
 echo 0 >/tmp/state/remount.exit
+download_gives "$newest" "$running" ''
 expect ok restart old 0
 
 case_of 'there are no variables of GRUB'
@@ -680,22 +700,62 @@ result=0
 /usr/libexec/vps-update >/tmp/output 2>&1 || result=$?
 mv /tmp/grubenv /boot/grub2/grubenv
 [ "$result" = 1 ] && [ "$(count 'systemctl reboot')" = 0 ] || wrong 'the server restarts'
+downloads 0
 
 case_of 'the attempt cannot be written'
 new_image "$newest"
 download_gives "$newest" "$running" ''
 mkdir "$attempted.new"
-expect error keep old 0
+expect error keep old 0 removed
 rmdir "$attempted.new"
 
 case_of 'the metrics cannot be written'
 new_image "$newest"
 download_gives "$newest" "$running" ''
 mkdir "$metrics/vps-update.prom.new"
-expect error keep old 0
+expect error keep old 0 removed
 night 'the night after metrics that could not be written'
 rmdir "$metrics/vps-update.prom.new"
+download_gives "$newest" "$running" ''
 expect ok restart old 0
+
+# The image can still start at the next restart, so GRUB must count.
+case_of 'the waiting image cannot be removed'
+new_image "$newest"
+download_gives "$newest" "$running" ''
+mkdir "$metrics/vps-update.prom.new"
+echo 1 >/tmp/state/cleanup.exit
+result=0
+/usr/libexec/vps-update >/tmp/output 2>&1 || result=$?
+rmdir "$metrics/vps-update.prom.new"
+[ "$result" = 1 ] || wrong "the exit code is $result"
+[ "$(cat /boot/grub2/grubenv)" = $'boot_success=1\nboot_counter=2' ] || wrong 'GRUB does not count'
+[ ! -e "$attempted" ] || wrong 'there is an attempt'
+
+# systemd stops the program, for example because a person restarts the server.
+# The second call of bootc status comes after the download.
+case_of 'the program must stop after the download'
+new_image "$newest"
+download_gives "$newest" "$running" ''
+mv /tmp/stubs/bootc /tmp/stubs/bootc-answers
+cat >/tmp/stubs/bootc <<'STUB'
+#!/bin/bash
+if [ "$*" = 'status --format json' ] && grep -qFx 'bootc upgrade' /tmp/state/calls \
+    && [ ! -e /tmp/state/stopped ]; then
+    touch /tmp/state/stopped
+    pkill -TERM -o -f /usr/libexec/vps-update
+    sleep 1
+fi
+exec /tmp/stubs/bootc-answers "$@"
+STUB
+chmod +x /tmp/stubs/bootc
+result=0
+/usr/libexec/vps-update >/tmp/output 2>&1 || result=$?
+mv /tmp/stubs/bootc-answers /tmp/stubs/bootc
+[ -e /tmp/state/stopped ] && [ "$result" = 143 ] || wrong "the exit code is $result"
+[ "$(count 'systemctl reboot')" = 0 ] || wrong 'the server restarts'
+[ "$(jq .status.staged /tmp/state/status)" = null ] || wrong 'an image still waits for a restart'
+[ "$(cat /boot/grub2/grubenv)" = boot_success=1 ] || wrong 'GRUB counts, but there is no restart'
 
 case_of 'there is no success time yet'
 rm "$metrics/vps-update.prom"
@@ -869,9 +929,28 @@ expect() {
 echo 'case: the new image runs'
 status '' "$newest" "$running"
 expect kept "$newest"
+rollbacks() { [ "$(grep -cFx 'bootc rollback' /tmp/state/calls || true)" = "$1" ] || { echo "not $1 rollbacks"; exit 1; }; }
+rollbacks 0
 echo 'case: the new image does not start, and GRUB started the old one'
+queued=true
 status '' "$running" "$newest"
 expect kept "$newest"
+rollbacks 0
+# After "bootc rollback", greenboot removes the variable. If the power fails
+# before that, a second rollback would select the bad image again.
+echo 'case: the same, but the power failed after the rollback'
+queued=false
+status '' "$running" "$newest"
+expect removed "$newest"
+rollbacks 0
+# Here the boot check of the new image failed. After the power failure, GRUB
+# starts the second entry, which is the new image now.
+echo 'case: the power failed after the rollback, and GRUB started the new image'
+queued=true
+status '' "$newest" "$running"
+expect kept "$newest"
+rollbacks 1
+queued=false
 echo 'case: ostree did not install the new image'
 status '' "$running" "$other"
 expect removed "$newest"
@@ -884,7 +963,7 @@ echo boot_success=0 >/boot/grub2/grubenv
 /usr/libexec/vps-check-install
 [ ! -s /tmp/state/calls ]
 echo 'case: bootc status does not work'
-for text in '' '{}' 'no JSON'; do
+for text in '' '{}' 'no JSON' "$(status '' "$running" "$newest"; jq 'del(.status.rollbackQueued)' /tmp/state/status)"; do
     printf '%s=%s\n' "$variable" "$newest" >/boot/grub2/grubenv
     answer status 0 <<<"$text"
     if /usr/libexec/vps-check-install; then echo "no error"; exit 1; fi

@@ -16,9 +16,12 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/run.sh"
 
-# The bad images, see build_bad_images. All but the last one do not start.
+# The bad images, see build_bad_images. All but the last one do not start. The
+# image "check" is only for power_cut_new, because vps-update never installs an
+# image again whose boot check failed.
 bad_images=(init initramfs disk mount emergency nossh)
-cases=(one_image "${bad_images[@]}" allow_again old_image_fails systemd_crash good finalize)
+cases=(one_image "${bad_images[@]}" allow_again old_image_fails power_cut_new power_cut_old
+    no_restart person_restarts systemd_crash good finalize)
 
 # add_to_initramfs <file> <text>: print the lines of a Dockerfile. The kernel
 # accepts a second archive after the first one, and its files win.
@@ -56,6 +59,10 @@ DOCKERFILE
     test_image nossh <<'DOCKERFILE'
 RUN systemctl disable sshd.service
 DOCKERFILE
+    # This image starts, but its boot check fails without a wait
+    test_image check <<'DOCKERFILE'
+RUN printf '#!/bin/bash\nexit 1\n' >/usr/lib/greenboot/check/required.d/00-vm-test.sh
+DOCKERFILE
 
     say "adding the images to the registry"
     in_runner --env "CONFIG=${registry_config/ROOT/registry}" -- bash -euo pipefail -c '
@@ -70,7 +77,7 @@ DOCKERFILE
             cosign sign --yes --key /work/keys/good.key --recursive --new-bundle-format=false \
                 --use-signing-config=false --tlog-upload=false --allow-insecure-registry \
                 "127.0.0.1:5055/vps-edge@$digest" >/dev/null 2>/tmp/log || { cat /tmp/log; exit 1; }
-        done' - "${bad_images[@]}"
+        done' - "${bad_images[@]}" check
 }
 
 # In each case, $vm is the name of the VM, and $boot the ID of its last boot.
@@ -248,6 +255,110 @@ case_old_image_fails() {
     healthy v1
     starts "$line"
     ok "GRUB does not start the bad image for ever if the old one failed too"
+}
+
+# replace_bootc <unit>: this unit uses the script from stdin and not bootc. The
+# files are in /etc and /var, so each image uses them.
+replace_bootc() {
+    vm_ssh "$vm" 'cat >/tmp/bootc'
+    root "$1" <<'SCRIPT'
+mkdir -p /var/lib/vm-test "/etc/systemd/system/$1.d"
+install -m 0755 /tmp/bootc /var/lib/vm-test/bootc
+chcon --reference=/usr/bin/true /var/lib/vm-test/bootc
+printf '[Service]\nEnvironment=PATH=/var/lib/vm-test:/usr/bin:/usr/sbin\n' >"/etc/systemd/system/$1.d/vm-test.conf"
+systemctl daemon-reload
+SCRIPT
+}
+restore_bootc() {
+    root "$1" <<'SCRIPT'
+rm -r /var/lib/vm-test "/etc/systemd/system/$1.d/vm-test.conf"
+systemctl daemon-reload
+SCRIPT
+}
+
+# power_cut <image>: greenboot goes back from this image, and the power fails
+# between "bootc rollback" and the next step of greenboot. After that, the old
+# image must be the first one, also for the restarts that follow.
+power_cut() {
+    local line
+    replace_bootc greenboot-healthcheck.service <<'SCRIPT'
+#!/bin/bash
+/usr/bin/bootc "$@" || exit
+if [ "$1" = rollback ] && [ ! -e /var/lib/vm-test/power-cut ]; then
+    touch /var/lib/vm-test/power-cut
+    sync /var/lib/vm-test/power-cut /var/lib/vm-test
+    echo b >/proc/sysrq-trigger
+    sleep 60
+fi
+SCRIPT
+    update_to "$1"
+    # SSH can also answer in the bad image, and before the power fails
+    until wait_boot 600 && vm_ssh "$vm" 'cat /usr/share/vps-edge/vm-test; ls /var/lib/vm-test' 2>/dev/null \
+        | tr '\n' ' ' | grep -Fx 'v1 bootc power-cut ' >/dev/null; do :; done
+    healthy v1
+    root <<'SCRIPT' || fail "$vm: the bad image is the first one after the power failure"
+journalctl --no-pager -o cat -u greenboot-healthcheck.service --since -10min | grep vps-check-install: || true
+[ "$(bootc status --format json | jq .status.rollbackQueued)" = false ] || { echo "the next restart starts the bad image"; exit 1; }
+SCRIPT
+    restore_bootc greenboot-healthcheck.service
+    line=$(console_line)
+    restart
+    wait_boot 180
+    healthy v1
+    [ "$(starts "$line" | awk '{ sum += $1 } END { print sum }')" = 1 ] \
+        || fail "$vm: the restart did not start the old image directly"
+    ok "a power failure during the rollback from the image $1 does not bring it back"
+}
+# The old image does the rollback, because the new one does not start
+case_power_cut_old() { power_cut init; }
+# The new image does the rollback, because its boot check fails
+case_power_cut_new() { power_cut check; }
+
+# A step after the download fails. Then no image waits for a restart. The next
+# night does the same update again.
+case_no_restart() {
+    root <<'SCRIPT'
+mkdir /var/lib/vps-edge/metrics/vps-update.prom.new
+SCRIPT
+    update_to mount
+    root <<'SCRIPT' || fail "$vm: an update that failed leaves something"
+rmdir /var/lib/vps-edge/metrics/vps-update.prom.new
+systemctl show -P Result bootc-fetch-apply-updates.service | grep -Fx exit-code
+journalctl -b --no-pager -o cat -u bootc-fetch-apply-updates.service | grep -F 'vps-update: downloading image'
+bootc status --format json | jq -c .status.staged
+grub2-editenv list
+[ "$(bootc status --format json | jq -r .status.staged)" = null ]
+[ "$(grub2-editenv list)" = boot_success=1 ]
+systemctl reset-failed bootc-fetch-apply-updates.service
+SCRIPT
+    ok "an update that fails after the download leaves no image and no counter"
+    bad_image mount
+}
+
+# A person restarts the server directly after the download of a bad image,
+# before vps-update restarts it.
+case_person_restarts() {
+    replace_bootc bootc-fetch-apply-updates.service <<'SCRIPT'
+#!/bin/bash
+/usr/bin/bootc "$@" || exit
+if [ "$*" = upgrade ]; then touch /run/vm-test-downloaded; sleep 300; fi
+SCRIPT
+    local job line
+    line=$(console_line)
+    update_to initramfs &
+    job=$!
+    root <<'SCRIPT' || fail "$vm: no image waits for a restart"
+for ((i = 0; i < 300; i++)); do [ ! -e /run/vm-test-downloaded ] || break; sleep 1; done
+[ "$(bootc status --format json | jq -r .status.staged)" != null ]
+SCRIPT
+    restart
+    wait_boot 300
+    wait "$job"
+    healthy v1
+    note "starts of the kernel for each system:"
+    starts "$line"
+    restore_bootc bootc-fetch-apply-updates.service
+    ok "the server comes back if a person restarts it during an update to a bad image"
 }
 
 case_systemd_crash() {

@@ -92,10 +92,25 @@ record_attempt() {
         && sync "$(dirname "$attempted")"
 }
 
+# undo_download: this runs at each end of this program after boot_counter is set,
+# but not if the server restarts. A person can restart the server at any time, so
+# no image can wait then. If it is not possible to remove the image, GRUB must
+# still count its starts.
+undo_download() {
+    local code=$?
+    trap - EXIT
+    if ! bootc status --format json | jq -e '.status | has("staged") and .staged == null' >/dev/null; then
+        echo "vps-update: removing the image that waits for a restart"
+        rpm-ostree cleanup --pending || fail "cannot remove the waiting image, so boot_counter stays"
+    fi
+    /usr/libexec/vps-grubenv unset boot_counter || fail "cannot remove boot_counter"
+    exit "$code"
+}
+
 # undo_attempt <message>: there is no restart, so there was no attempt.
 undo_attempt() {
+    trap undo_download EXIT
     rm -f "$attempted"
-    /usr/libexec/vps-grubenv unset boot_counter || echo "vps-update: cannot remove boot_counter" >&2
     fail "$1"
 }
 
@@ -170,6 +185,15 @@ if [ "$newest" = "$running" ]; then
 fi
 stop_if_failed_before "$newest"
 
+# If the kernel or the early boot of the new image fails, greenboot never runs,
+# and GRUB would start that image for ever. With this number, GRUB goes back to
+# the old image after three starts without a good boot check. A good boot check
+# removes the number, also if the old image starts again. greenboot itself sets
+# a number only after a boot check that failed. This comes before the download,
+# because the image can start at any restart after it.
+/usr/libexec/vps-grubenv set boot_counter=2 || fail "cannot write to /boot, so there is no update"
+trap undo_download EXIT
+
 echo "vps-update: downloading image $newest"
 timeout 1h bootc upgrade || fail "cannot download image $newest"
 
@@ -179,9 +203,6 @@ status=$(bootc status --format json) || fail "bootc status failed after the down
 waiting=$(read_digest staged)
 [ "$waiting" != none ] || fail "bootc did not prepare an image for the restart"
 digest=$waiting
-if is_bad "$digest" || in_file "$digest" "$attempted"; then
-    remove_waiting
-fi
 stop_if_failed_before "$digest"
 
 # A success time that is new here is only for the last update: its image is
@@ -195,15 +216,10 @@ fi
 # attempt, because without a restart there was no attempt.
 write_result "$result" 0
 
-# If the kernel or the early boot of the new image fails, greenboot never runs,
-# and GRUB would start that image for ever. With this number, GRUB goes back to
-# the old image after three starts without a good boot check. A good boot check
-# removes the number, also if the old image starts again. greenboot itself sets
-# a number only after a boot check that failed.
-/usr/libexec/vps-grubenv set boot_counter=2 || fail "cannot write to /boot, so there is no restart"
-
 # If the restart does not install the image, the file "attempted" prevents a
-# restart each night.
+# restart each night. From here on, a signal can also come from the restart, so
+# only an error removes the image.
+trap - EXIT
 record_attempt "$digest" || undo_attempt "cannot write $attempted, so there is no restart"
 
 echo "vps-update: restarting the server to install image $digest"
