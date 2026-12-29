@@ -13,8 +13,10 @@ APP_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 containers=()
 volumes=()
+layers=
 cleanup() {
     local i
+    [ -z "$layers" ] || rm -rf "$layers"
     # A test that still runs removes its own containers when it stops.
     for i in $(jobs -p); do kill "$i" 2>/dev/null || true; done
     # The last one goes first, because it can use the network of another one.
@@ -154,6 +156,19 @@ for unit in nftables sshd chronyd greenboot-healthcheck prometheus-node-exporter
     systemctl is-enabled "$unit" || { echo "$unit is not enabled"; exit 1; }
 done
 SCRIPT
+
+# Docker puts an empty /etc/hostname into each new container, also before it
+# starts. So read the file from the layers of the image. The last one counts.
+layers=$(mktemp -d)
+docker save "$IMAGE" | tar -x -C "$layers"
+name=
+while read -r layer; do
+    if value=$(tar -xOf "$layers/$layer" etc/hostname 2>/dev/null); then name=$value; fi
+done < <(jq -r '.[0].Layers[]' "$layers/manifest.json")
+rm -rf "$layers"
+layers=
+[ "$name" = vps-edge ] || fail "the image has the host name '$name' and not vps-edge"
+echo "ok: the image has the host name vps-edge"
 
 check "resolved does not listen for LLMNR and mDNS" <<'SCRIPT'
 config=$(systemd-analyze cat-config systemd/resolved.conf)

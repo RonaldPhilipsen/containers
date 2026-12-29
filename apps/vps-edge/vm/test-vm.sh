@@ -683,6 +683,13 @@ open=$(ss -ltnuH | awk '{print $1, $5}' | grep -vE ' (127\.|\[::1\])' | sed 's/ 
 echo "$open"
 [ "$open" = $'tcp 22\ntcp 443\nudp 51820' ]
 SCRIPT
+    # node-exporter sends this name, and the dashboard for nodes shows it
+    check "the host name is vps-edge" <<'SCRIPT'
+hostnamectl
+[ "$(hostnamectl --static)" = vps-edge ]
+[ "$(uname -n)" = vps-edge ]
+curl -fsS http://127.0.0.1:9100/metrics | grep '^node_uname_info{.*nodename="vps-edge"'
+SCRIPT
     check "a gateway that does not answer does not delay the boot" <<'SCRIPT'
 if ping -c 1 -W 2 159.195.20.1; then exit 1; fi
 ready=$(($(systemctl show -P ActiveEnterTimestampMonotonic greenboot-healthcheck.service) / 1000000))
