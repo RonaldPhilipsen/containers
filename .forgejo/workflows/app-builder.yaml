@@ -208,7 +208,13 @@ jobs:
           IMAGE: ${{ steps.image.outputs.name }}
           VERSION: ${{ steps.app-options.outputs.version }}
         run: |
-          DIGEST=$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{ json . }}' | jq --raw-output '.manifest.digest')
+          # GHCR can answer "not found" for a moment after the push
+          for attempt in {1..10}; do
+              DIGEST=$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{ json . }}' | jq --raw-output '.manifest.digest') || DIGEST=""
+              [[ -z "$DIGEST" && "$attempt" -lt 10 ]] || break
+              echo "${IMAGE}:${VERSION} is not in the registry yet (attempt ${attempt})"
+              sleep 6
+          done
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::bad digest '$DIGEST'"; exit 1; }
           echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
 
