@@ -65,29 +65,29 @@ done
 SWAP_SCRIPT='
 set -euo pipefail
 live=/var/lib/towonel
-changed=no
+changed=no moved=no
 for key in hub_kek.key invite_hash.key; do
     if [ -e "$live/$key" ] && ! cmp -s "$key" "$live/$key"; then changed=yes; fi
 done
 if [ "$changed" = yes ]; then
     backup=$live/hub.db.backup-$(date -u +%Y%m%dT%H%M%SZ)
     while [ -e "$backup" ]; do backup=$backup.1; done
-    moved=no
     for suffix in "" -wal -shm -journal; do
         if [ -e "$live/hub.db$suffix" ]; then
             mv -T "$live/hub.db$suffix" "$backup$suffix"
             moved=yes
         fi
     done
-    if [ "$moved" = yes ]; then
-        echo "The saved keys do not fit the database of the server, so it moved to"
-        echo "$backup"
-        echo "The invites and tenants in that database are not active now."
-    fi
 fi
 find . -type f -print0 | while IFS= read -r -d "" file; do
     mv -fT "$file" "$live/$file"
 done
+# Print this last. If the connection is lost, echo stops this program.
+if [ "$moved" = yes ]; then
+    echo "The keys on the server changed, so its database moved to the backup"
+    echo "$backup"
+    echo "The invites and tenants in that database are not active now."
+fi
 '
 
 # The whole archive arrives before anything changes, so a broken connection
@@ -131,6 +131,8 @@ for ((second = 0; second < wait; second++)); do
 done
 echo "keys.sh: the keys are in place and towonel.service started, but the hub" >&2
 echo "keys.sh: does not answer on 127.0.0.1:9091 after $wait seconds." >&2
+echo "keys.sh: Possibly /var/lib/towonel/hub.db does not fit the keys, for" >&2
+echo "keys.sh: example if hub_kek.key was missing on the server before." >&2
 echo "keys.sh: See journalctl -u towonel.service on the server." >&2
 exit 5
 '

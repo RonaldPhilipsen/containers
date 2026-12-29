@@ -10,8 +10,8 @@ set -euo pipefail
 IMAGE="${1:-localhost/vps-edge:45.0}"
 KEYS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/keys.sh
 
-HUB_IMAGE=git.ow-ops.eu/towonel/towonel-hub-caddy:1.16.0
-APP_DIR=$(dirname "$(dirname "$KEYS")")
+QUADLET=$(docker run --rm "$IMAGE" cat /usr/share/containers/systemd/towonel.container)
+HUB_IMAGE=$(sed -n 's/^Image=//p' <<<"$QUADLET")
 
 T=$(mktemp -d)
 C="keys-test-$$"
@@ -45,6 +45,9 @@ env >>"$T/seen/env"
 [ "$1 $2 $3 $4" = '-T -l admin --' ] || { echo "ssh stub: unexpected: $*" >&2; exit 99; }
 [ "$5" = vps.test ] || { echo "ssh stub: unknown host $5" >&2; exit 99; }
 shift 5
+# With this file, the remote program cannot write its messages, as after a lost
+# connection.
+[ ! -e "$T/no-output" ] || set -- "$* >/dev/full"
 exec docker exec -i "$C" runuser -u admin -- bash -c "$*"
 STUB
 
@@ -347,9 +350,22 @@ backup=$(server <<<'cd /var/lib/towonel; compgen -G "hub.db.backup-*" | grep -v 
 diff <(db_files) <(printf '%s\n' "$backup:database" "$backup-shm:database-shm" \
     "$backup-wal:database-wal" | LC_ALL=C sort) || fail "the backup of the database is not complete"
 says "$backup"
+says 'The keys on the server changed'
 says 'not active'
 no_staging
 ok "push --force with other keys moves the database to a backup"
+
+server_keys fresh
+server <<<'rm /var/lib/towonel/hub.db*'
+server_db
+touch "$T/no-output"
+expect_error push vps.test --force
+rm "$T/no-output"
+[ "$(server_sums)" = "$saved" ] || fail "a lost connection after the move of hub.db stops the restore"
+[ "$(server_calls | tail -n 1)" = 'start towonel.service' ] \
+    || fail "towonel.service does not start after a lost connection"
+no_staging
+ok "a connection that is lost after the move of the database does not stop the restore"
 
 server <<<'rm /var/lib/towonel/hub.db*'
 server_db
@@ -388,6 +404,7 @@ empty_server
 server <<<'touch /tmp/hub-dead'
 expect_error push vps.test
 says 'does not answer on 127.0.0.1:9091'
+says 'hub.db does not fit the keys'
 no_staging
 ok "push fails if the hub does not come up"
 
@@ -486,8 +503,7 @@ real_hub() {
     local side hub="keys-test-$$-hub" options=() line
     while IFS= read -r line; do
         options+=(--env "$line")
-    done < <(sed -n 's/^Environment=//p' \
-        "$APP_DIR/rootfs/usr/share/containers/systemd/towonel.container")
+    done < <(sed -n 's/^Environment=//p' <<<"$QUADLET")
     hub_is_up() { docker exec "$C" bash -c 'exec 3<>/dev/tcp/127.0.0.1/9091' 2>/dev/null; }
     wait_for_hub() {
         for _ in $(seq 60); do
@@ -536,11 +552,7 @@ real_hub() {
     watcher=
     ok "the real hub of server B answers with the keys of server A"
 }
-if docker image inspect "$HUB_IMAGE" >/dev/null 2>&1; then
-    real_hub
-else
-    echo "skip: the test with the real Towonel needs the image $HUB_IMAGE"
-fi
+real_hub
 
 # No secret in the output, in the arguments or in the environment.
 ! grep -aqF "$marker" "$T/seen/output" || fail "a secret is in the output"

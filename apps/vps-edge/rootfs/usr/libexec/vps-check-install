@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# greenboot-healthcheck.service runs this before greenboot.
+#
+# Before the restart into a new image, greenboot writes the digest of that image
+# into greenboot_next_deployment_id. If another image starts, greenboot thinks
+# that the new one failed, and runs "bootc rollback". That is wrong if ostree
+# could not install the new image during the shutdown: the server then still has
+# its good image, and "bootc rollback" selects an older one for the next restart.
+# So remove the variable if the server does not have the new image.
+set -euo pipefail
+name=greenboot_next_deployment_id
+next=$(grub2-editenv /boot/grub2/grubenv list | sed -n "s/^$name=//p")
+[ -n "$next" ] || exit 0
+status=$(bootc status --format json)
+known=$(jq -er '.status.booted.image.imageDigest,
+    (.status.rollback, .status.staged | .image.imageDigest // empty)' <<<"$status")
+if ! grep -Fxq -- "$next" <<<"$known"; then
+    echo "vps-check-install: ostree did not install image $next"
+    /usr/libexec/vps-grubenv unset "$name"
+fi

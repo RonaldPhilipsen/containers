@@ -17,7 +17,8 @@ SupplementaryGroups=systemd-journal
 ExecStart=/usr/bin/otelcol-contrib --config=/usr/share/vps-edge/otelcol.yaml
 # After a failure, remove damaged files of the queue and the position.
 ExecStopPost=/usr/libexec/otelcol-repair
-# otelcol-repair needs up to 40 seconds.
+# otelcol-repair needs up to 60 seconds: four trials of 10 seconds, and up to 5
+# more seconds to stop each of them.
 TimeoutStopSec=90
 Restart=always
 RestartSec=5

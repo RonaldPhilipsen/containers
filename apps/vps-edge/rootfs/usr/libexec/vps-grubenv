@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Change a variable of GRUB: vps-grubenv set <name=value>, or unset <name>
+#
+# /boot is read-only. As in greenboot, it is writable only for this program, in
+# its own mount namespace. systemd mounts /boot at the first access, so stat
+# must come first, outside of that namespace.
+set -euo pipefail
+[ "$#" = 2 ] || { echo "usage: vps-grubenv set|unset <argument>" >&2; exit 2; }
+stat /boot/grub2/grubenv >/dev/null
+# shellcheck disable=SC2016 # the new shell reads its own arguments
+exec unshare --mount --propagation slave bash -euc '
+    mount -o remount,rw /boot
+    grub2-editenv /boot/grub2/grubenv "$@"' - "$@"

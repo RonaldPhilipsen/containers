@@ -71,6 +71,7 @@ RUN dnf -y install --setopt=install_weak_deps=False qemu-system-x86-core qemu-im
     && dnf clean all
 COPY --from=ghcr.io/sigstore/cosign/cosign:v3.1.7 /ko-app/cosign /usr/bin/cosign
 COPY --from=docker.io/library/registry:3 /bin/registry /usr/bin/registry
+COPY --from=docker.io/otel/opentelemetry-collector-contrib:0.167.0 /otelcol-contrib /usr/bin/otelcol-contrib
 DOCKERFILE
 }
 

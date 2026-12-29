@@ -1,0 +1,14 @@
+# Nobody can log in on the console, so each failure of an early boot must
+# restart the server. After some starts, GRUB then uses the old image. Without
+# these options, a failure waits for a person.
+kargs = [
+    # The kernel stops: restart after 10 seconds.
+    "panic=10",
+    # systemd itself crashes: restart, do not freeze.
+    "systemd.crash_action=reboot",
+    # An error in the initramfs: restart, do not open a shell.
+    "rd.shell=0",
+    "rd.emergency=reboot",
+    # Wait 60 seconds for the disk, not 180.
+    "rd.retry=60",
+]

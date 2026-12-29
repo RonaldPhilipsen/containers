@@ -84,6 +84,21 @@ stop_if_failed_before() {
     fi
 }
 
+# record_attempt <digest>: this must be on the disk before the restart.
+record_attempt() {
+    echo "$1" >"$attempted.new" \
+        && sync "$attempted.new" \
+        && mv "$attempted.new" "$attempted" \
+        && sync "$(dirname "$attempted")"
+}
+
+# undo_attempt <message>: there is no restart, so there was no attempt.
+undo_attempt() {
+    rm -f "$attempted"
+    /usr/libexec/vps-grubenv unset boot_counter || echo "vps-update: cannot remove boot_counter" >&2
+    fail "$1"
+}
+
 # read_status <jq filter>: no output, a missing value and null are errors.
 read_status() {
     jq -er "$1" <<<"$status" 2>/dev/null
@@ -180,15 +195,16 @@ fi
 # attempt, because without a restart there was no attempt.
 write_result "$result" 0
 
-# If the restart does not install the image, this file prevents a restart each
-# night. It must be on the disk before the restart.
-echo "$digest" >"$attempted.new"
-sync "$attempted.new"
-mv "$attempted.new" "$attempted"
-sync "$(dirname "$attempted")"
+# If the kernel or the early boot of the new image fails, greenboot never runs,
+# and GRUB would start that image for ever. With this number, GRUB goes back to
+# the old image after three starts without a good boot check. A good boot check
+# removes the number, also if the old image starts again. greenboot itself sets
+# a number only after a boot check that failed.
+/usr/libexec/vps-grubenv set boot_counter=2 || fail "cannot write to /boot, so there is no restart"
+
+# If the restart does not install the image, the file "attempted" prevents a
+# restart each night.
+record_attempt "$digest" || undo_attempt "cannot write $attempted, so there is no restart"
 
 echo "vps-update: restarting the server to install image $digest"
-if ! systemctl reboot; then
-    rm -f "$attempted"
-    fail "cannot restart the server"
-fi
+systemctl reboot || undo_attempt "cannot restart the server"

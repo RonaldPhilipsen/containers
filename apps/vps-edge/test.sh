@@ -14,8 +14,10 @@ APP_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 containers=()
 volumes=()
 cleanup() {
-    # The last one goes first, because it can use the network of another one.
     local i
+    # A test that still runs removes its own containers when it stops.
+    for i in $(jobs -p); do kill "$i" 2>/dev/null || true; done
+    # The last one goes first, because it can use the network of another one.
     for ((i = ${#containers[@]} - 1; i >= 0; i--)); do
         docker rm -f "${containers[i]}" >/dev/null 2>&1 || true
     done
@@ -110,7 +112,7 @@ ssh-keygen -lf "$keys" \
 SCRIPT
 
 check "the image has no SSH host keys" <<'SCRIPT'
-! compgen -G '/etc/ssh/ssh_host_*'
+if compgen -G '/etc/ssh/ssh_host_*'; then exit 1; fi
 SCRIPT
 
 check "admin has a home folder and sudo without a password" <<'SCRIPT'
@@ -300,6 +302,27 @@ systemctl is-enabled bootc-fetch-apply-updates.timer
 [ "$(systemctl is-enabled rpm-ostree-countme.timer)" = masked ]
 SCRIPT
 
+# Nobody can log in on the console. The VM test (vm/test-boot-failure.sh) shows
+# that these settings work.
+check "a failure of an early boot restarts the server" <<'SCRIPT'
+python3 -c '
+import glob, tomllib
+print(*[arg for name in sorted(glob.glob("/usr/lib/bootc/kargs.d/*.toml")) for arg in tomllib.load(open(name, "rb"))["kargs"]])' >/tmp/output
+[ "$(cat /tmp/output)" = 'panic=10 systemd.crash_action=reboot rd.shell=0 rd.emergency=reboot rd.retry=60' ]
+mkdir -p /run/systemd
+for name in emergency rescue; do
+    runuser -u admin -- /usr/lib/systemd/systemd --test --system --unit=$name.target >/tmp/units 2>&1
+    awk -v name="$name.service:" '$1 == "→" && $2 == "Unit" { found = ($3 == name) } found' /tmp/units >/tmp/messages
+    [ "$(sed -n 's/^[[:space:]]*Command Line: //p' /tmp/messages)" = "/usr/bin/echo \"vps-edge: $name mode, so the server restarts\"" ]
+    [ "$(systemctl cat $name.service | grep -cE '^(Success|Failure)Action=reboot-force$')" = 2 ]
+done
+# "bootc install" makes the menu of GRUB from these files, in this order.
+cd /usr/lib/bootupd/grub2-static/configs.d
+grub2-script-check 07_vps-edge.cfg
+[ "$(ls | grep -A 1 -Fx 07_vps-edge.cfg)" = $'07_vps-edge.cfg\n08_greenboot.cfg' ]
+if grep -rn fwsetup .; then echo "GRUB can start the firmware settings"; exit 1; fi
+SCRIPT
+
 # bootc needs a real installation, so the next checks use a program with the
 # same name that gives prepared answers. It writes its arguments to a file.
 # The answers have the format of bootc 1.17.1. ostree is the real program.
@@ -328,6 +351,33 @@ cat "/tmp/state/$answer"
 exit "$(cat "/tmp/state/$answer.exit")"
 STUB
 chmod +x /tmp/stubs/bootc
+
+# /boot is read-only, and only a new mount namespace can write to it. The
+# container cannot mount, so grub2-editenv looks if both commands ran.
+cat >/tmp/stubs/unshare <<'STUB'
+#!/bin/bash
+while [[ "$1" == --* ]]; do [ "$1" != --mount ] || export NEW_NAMESPACE=yes; shift; done
+[ "$1" != slave ] || shift
+exec "$@"
+STUB
+cat >/tmp/stubs/mount <<'STUB'
+#!/bin/bash
+[ "$NEW_NAMESPACE $*" = 'yes -o remount,rw /boot' ] || { echo "unexpected: mount $*" >&2; exit 99; }
+[ "$(cat /tmp/state/remount.exit)" = 0 ] || exit 32
+touch /tmp/state/writable
+STUB
+# The real grub2-editenv does not work on the file system of a container.
+cat >/tmp/stubs/grub2-editenv <<'STUB'
+#!/bin/bash
+[ -e "$1" ] || { echo "no file $1" >&2; exit 1; }
+[ "$2" != list ] || exec cat "$1"
+rm /tmp/state/writable || { echo "/boot is read-only" >&2; exit 1; }
+sed -i "/^${3%%=*}=/d" "$1"
+[ "$2" != set ] || echo "$3" >>"$1"
+STUB
+chmod +x /tmp/stubs/*
+mkdir -p /boot/grub2
+echo 0 >/tmp/state/remount.exit
 
 # answer <status|check|upgrade> <exit code>: the text comes from stdin.
 answer() { cat >"/tmp/state/$1"; echo "$2" >"/tmp/state/$1.exit"; }
@@ -376,9 +426,10 @@ cat >/tmp/stubs/systemctl <<'STUB'
 #!/bin/bash
 echo "systemctl $*" >>/tmp/state/calls
 cp /var/lib/vps-update/attempted /tmp/state/attempted-at-restart
+cp /boot/grub2/grubenv /tmp/state/grubenv-at-restart
 exit "$(cat /tmp/state/restart.exit)"
 STUB
-chmod +x /tmp/stubs/rpm-ostree /tmp/stubs/systemctl
+chmod +x /tmp/stubs/*
 mkdir /tmp/empty
 
 # pulled <digest>: the last image that bootc downloaded, in the real storage.
@@ -425,6 +476,8 @@ case_of() {
     no_changes
     answer upgrade 0 </dev/null
     echo 0 >/tmp/state/restart.exit
+    echo 0 >/tmp/state/remount.exit
+    echo boot_success=1 >/boot/grub2/grubenv
 }
 
 wrong() {
@@ -445,7 +498,15 @@ expect() {
         [ "$result" = 1 ] || wrong "the exit code is $result"
     fi
     [ -s /tmp/output ] || wrong 'there is no message'
-    [ "$2" = keep ] || restarts=1
+    if [ "$2" = restart ]; then
+        restarts=1
+        # Without this number, GRUB starts a kernel that stops for ever.
+        [ "$(cat /tmp/state/grubenv-at-restart)" = $'boot_success=1\nboot_counter=2' ] \
+            || wrong 'GRUB does not count the starts of the new image'
+        [ "$1" = error ] || sed -i /^boot_counter=/d /boot/grub2/grubenv
+    fi
+    [ "$(cat /boot/grub2/grubenv)" = boot_success=1 ] \
+        || wrong 'GRUB counts, but there is no restart'
     [ "$(count 'systemctl reboot')" = "$restarts" ] || wrong "not $restarts restarts"
     time=$(metric vps_update_last_success_timestamp_seconds)
     if [ "$3" = new ]; then
@@ -584,6 +645,33 @@ expect error restart old 0
 night 'the night after a restart command that failed'
 echo 0 >/tmp/state/restart.exit
 expect ok restart old 0
+
+case_of '/boot cannot be writable'
+new_image "$newest"
+download_gives "$newest" "$running" ''
+echo 1 >/tmp/state/remount.exit
+expect error keep old 0
+grep -F 'cannot write to /boot' /tmp/output >/dev/null || wrong 'another message'
+[ ! -e "$attempted" ] || wrong 'there is an attempt'
+night 'the night after /boot was not writable'
+echo 0 >/tmp/state/remount.exit
+expect ok restart old 0
+
+case_of 'there are no variables of GRUB'
+new_image "$newest"
+download_gives "$newest" "$running" ''
+mv /boot/grub2/grubenv /tmp/grubenv
+result=0
+/usr/libexec/vps-update >/tmp/output 2>&1 || result=$?
+mv /tmp/grubenv /boot/grub2/grubenv
+[ "$result" = 1 ] && [ "$(count 'systemctl reboot')" = 0 ] || wrong 'the server restarts'
+
+case_of 'the attempt cannot be written'
+new_image "$newest"
+download_gives "$newest" "$running" ''
+mkdir "$attempted.new"
+expect error keep old 0
+rmdir "$attempted.new"
 
 case_of 'the metrics cannot be written'
 new_image "$newest"
@@ -746,29 +834,86 @@ SCRIPT2
 )
 SCRIPT
 
+# If ostree cannot install the new image, greenboot must not go back from the
+# image that runs.
+check "greenboot goes back only from an image that is installed" <<SCRIPT
+$bootc_stub
+$(cat <<'SCRIPT2'
+systemctl cat greenboot-healthcheck.service | grep -Fx 'ExecStartPre=-/usr/libexec/vps-check-install'
+variable=greenboot_next_deployment_id
+# expect <kept|removed> <digest in the variable>
+expect() {
+    printf 'boot_success=0\nfallback=1\n%s=%s\n' "$variable" "$2" >/boot/grub2/grubenv
+    /usr/libexec/vps-check-install
+    if [ "$1" = kept ]; then
+        grep -Fx "$variable=$2" /boot/grub2/grubenv
+    else
+        [ "$(cat /boot/grub2/grubenv)" = $'boot_success=0\nfallback=1' ]
+    fi
+}
+echo 'case: the new image runs'
+status '' "$newest" "$running"
+expect kept "$newest"
+echo 'case: the new image does not start, and GRUB started the old one'
+status '' "$running" "$newest"
+expect kept "$newest"
+echo 'case: ostree did not install the new image'
+status '' "$running" "$other"
+expect removed "$newest"
+echo 'case: the same, on a server with one image'
+status '' "$running" ''
+expect removed "$newest"
+echo 'case: a normal start'
+echo boot_success=0 >/boot/grub2/grubenv
+: >/tmp/state/calls
+/usr/libexec/vps-check-install
+[ ! -s /tmp/state/calls ]
+echo 'case: bootc status does not work'
+for text in '' '{}' 'no JSON'; do
+    printf '%s=%s\n' "$variable" "$newest" >/boot/grub2/grubenv
+    answer status 0 <<<"$text"
+    if /usr/libexec/vps-check-install; then echo "no error"; exit 1; fi
+    grep -Fx "$variable=$newest" /boot/grub2/grubenv
+done
+SCRIPT2
+)
+SCRIPT
+
 # greenboot runs its scripts with "bash -C" and does not use the first line.
 # In a container, the real greenboot does all but the restart and rollback.
-check "greenboot accepts a server with Towonel, and rejects the image without it" <<SCRIPT
+check "greenboot accepts a server that works, and rejects an image with a problem" --cap-add NET_ADMIN <<SCRIPT
 $bootc_stub
 $(cat <<'SCRIPT2'
 status '' "$running" "$other"
 rejected=/var/lib/vps-update/rejected
-# systemctl gives "activating" as often as the file says, then "active".
+units=(towonel.service sshd.service NetworkManager.service)
+ports=(9090 9091 8444 22)
+# For each unit there is a file that says how often systemctl gives
+# "activating". After that it gives "active".
 cat >/tmp/stubs/systemctl <<'STUB'
 #!/bin/bash
 echo "systemctl $*" >>/tmp/state/calls
-[ "$*" = 'is-active towonel.service' ] || exit 99
-starting=$(cat /tmp/state/starting)
+[ "$1" = is-active ] && [ "$#" = 2 ] || exit 99
+starting=$(cat "/tmp/state/starting-$2") || exit 99
 [ "$starting" = 0 ] && { echo active; exit 0; }
-echo $((starting - 1)) >/tmp/state/starting
+echo $((starting - 1)) >"/tmp/state/starting-$2"
 echo activating
 exit 3
 STUB
+# sleep does not wait, but the uptime then has 10 more seconds.
 cat >/tmp/stubs/sleep <<'STUB'
 #!/bin/bash
-echo "$1" >>/tmp/state/sleeps
+[ "$1" = 1 ] || exit 99
+echo 10 >>/tmp/state/sleeps
 STUB
-chmod +x /tmp/stubs/systemctl /tmp/stubs/sleep
+cat >/tmp/stubs/awk <<'STUB'
+#!/bin/bash
+if [ "${*: -1}" = /proc/uptime ]; then
+    exec /usr/bin/awk '{ sum += $1 } END { print int(sum) }' /tmp/state/sleeps /proc/uptime
+fi
+exec /usr/bin/awk "$@"
+STUB
+chmod +x /tmp/stubs/systemctl /tmp/stubs/sleep /tmp/stubs/awk
 
 # listen <port...>: only accept connections, as programs of this server do.
 listen() {
@@ -781,46 +926,84 @@ time.sleep(600)' "$@" &
     until [ -e /tmp/state/listening ]; do /usr/bin/sleep 0.1; done
     rm /tmp/state/listening
 }
-# greenboot_result <pass|fail> <times that systemctl says "activating">
+load_firewall() { nft -f /etc/sysconfig/nftables.conf; }
+# good_server: all that the check looks at is ready.
+good_server() {
+    [ -z "${listener:-}" ] || { kill "$listener"; wait "$listener" || true; }
+    listen "${ports[@]}"
+    for unit in "${units[@]}"; do echo 0 >"/tmp/state/starting-$unit"; done
+    load_firewall
+    status '' "$running" "$other"
+    rm -f "$rejected"
+}
+# greenboot_result <pass|fail>
 greenboot_result() {
     local result=pass
-    echo "$2" >/tmp/state/starting
     : >/tmp/state/sleeps
+    : >/tmp/state/calls
     /usr/libexec/greenboot/greenboot health-check >/tmp/output 2>&1 || result=fail
     cat /tmp/output
     grep -F 'Container environment detected' /tmp/output
     grep -F '/check/required.d/10-edge.sh' /tmp/output
     [ "$result" = "$1" ] || { echo "greenboot: $result"; exit 1; }
-    waited=$(awk '{ sum += $1 } END { print sum + 0 }' /tmp/state/sleeps)
+    waited=$(/usr/bin/awk '{ sum += $1 } END { print sum + 0 }' /tmp/state/sleeps)
+}
+# fails_with <message>: the check waits for 120 seconds, not longer, and names
+# only the check that failed.
+fails_with() {
+    greenboot_result fail
+    [ "$waited" -ge 100 ]
+    [ "$waited" -le 120 ]
+    grep -E "The server is not ready after 12[0-9] seconds: $1\$" /tmp/output
 }
 
 echo 'case: all is ready'
-listen 9090 9091 8444
-greenboot_result pass 0
+good_server
+greenboot_result pass
 [ "$waited" = 0 ]
-echo 'case: towonel.service is still starting'
-greenboot_result pass 100
-[ "$waited" = 100 ]
 [ ! -e "$rejected" ]
-kill "$listener"
-
-echo 'case: towonel.service does not start'
-listen 9090 9091 8444
-greenboot_result fail 100000
-[ "$waited" = 120 ]
-grep -F 'towonel.service is activating' /tmp/output
-[ "$(cat "$rejected")" = "$running" ]
-kill "$listener"
-
-for closed in 9090 9091 8444; do
-    echo "case: port $closed is closed"
-    listen $(printf '%s\n' 9090 9091 8444 | grep -v "$closed")
-    greenboot_result fail 0
-    [ "$waited" = 120 ]
-    grep -F "port $closed" /tmp/output
-    kill "$listener"
+for unit in "${units[@]}"; do
+    echo "case: $unit is still starting"
+    echo 10 >"/tmp/state/starting-$unit"
+    greenboot_result pass
+    [ "$waited" = 100 ]
 done
+# bootc status can be slow, so one good answer is enough.
+[ "$(grep -cFx 'bootc status --format json' /tmp/state/calls)" = 1 ]
+
+for unit in "${units[@]}"; do
+    echo "case: $unit does not start"
+    good_server
+    echo 100000 >"/tmp/state/starting-$unit"
+    fails_with "$unit is activating"
+    [ "$(cat "$rejected")" = "$running" ]
+done
+for closed in "${ports[@]}"; do
+    echo "case: port $closed is closed"
+    good_server
+    kill "$listener"
+    wait "$listener" || true
+    listen $(printf '%s\n' "${ports[@]}" | grep -vx "$closed")
+    fails_with "port $closed on 127.0.0.1 is closed"
+done
+echo 'case: the firewall is not loaded'
+good_server
+nft delete table inet vps_edge
+fails_with 'the firewall table vps_edge is not loaded'
+for text in '' '{}' 'no JSON' '{"status": {"booted": {"image": null}}}' \
+    '{"status": {"booted": {"image": {"imageDigest": "sha256:abc"}}}}'; do
+    echo "case: bootc status prints: $text"
+    good_server
+    answer status 0 <<<"$text"
+    fails_with 'bootc status has no digest of the running image'
+done
+echo 'case: two problems'
+good_server
+nft delete table inet vps_edge
+echo 100000 >/tmp/state/starting-sshd.service
+fails_with 'sshd.service is activating, the firewall table vps_edge is not loaded'
 # greenboot tries the same image more than once.
+greenboot_result fail
 [ "$(cat "$rejected")" = "$running" ]
 SCRIPT2
 )
@@ -1013,7 +1196,7 @@ SCRIPT2
 )
 SCRIPT
 
-# The two next checks take long, so they run at the same time as the others.
+# The next checks take long, so they run at the same time as the others.
 # background <name> [docker run options...]: run "check" with the script from
 # stdin. finish_background waits for all of them.
 background_files=$(mktemp -d)
@@ -1027,6 +1210,11 @@ background() {
         >"$background_files/${#background_jobs[@]}" 2>&1 &
     background_jobs+=("$!")
 }
+# background_program <command...>: the same for a program on this side.
+background_program() {
+    "$@" >"$background_files/${#background_jobs[@]}" 2>&1 &
+    background_jobs+=("$!")
+}
 finish_background() {
     local i result=0
     for i in "${!background_jobs[@]}"; do
@@ -1036,6 +1224,9 @@ finish_background() {
     rm -r "${background_files:?}"
     return "$result"
 }
+
+# The test of keys.sh starts its own containers and removes them.
+background_program "$APP_DIR/scripts/test-keys.sh" "$IMAGE"
 
 background "the collector recovers from damaged files, and keeps good ones" \
     --network none "${telemetry_options[@]}" <<SCRIPT
@@ -1059,17 +1250,23 @@ names=$(cd /var/lib/otelcol && find . -type f | sort)
 repair_case() {
     local before after removed=none seconds=$SECONDS
     echo "case: $1"
-    before=$(date +%s)
+    # Two cases can be in the same second, so look for the new lines by position.
+    before=$(journalctl --no-pager -n 1 -o cat --show-cursor | sed -n 's/^-- cursor: //p')
     SERVICE_RESULT=${result:-exit-code} run_line ExecStopPost
     [ $((SECONDS - seconds)) -lt 60 ]
     [ -n "$(ls "$queue")" ] || removed=queue
     if [ -z "$(ls "$position")" ]; then
         [ "$removed" = none ] && removed=position || removed=both
     fi
-    after=$(journalctl --no-pager -o cat -t otelcol-repair --since "@$before")
+    after=$(journalctl --no-pager -o cat -t otelcol-repair --after-cursor="$before")
     echo "$after"
     [ "$removed" = "$2" ] || { echo "removed: $removed"; exit 1; }
-    if [ "$2" = none ]; then ! grep damaged <<<"$after"; else grep -F damaged <<<"$after"; fi
+    if [ "$2" != none ]; then
+        grep -F damaged <<<"$after"
+    elif grep damaged <<<"$after"; then
+        echo "a message about a file that is not damaged"
+        exit 1
+    fi
     # No copy and no folder of the trial stays there.
     [ "$(ls /var/lib/otelcol)" = $'position\nqueue' ]
 }
@@ -1108,7 +1305,7 @@ same_as_before /tmp/good /var/lib/otelcol
 good_storage
 cp "$config" /tmp/config
 echo 'wrong: true' >>"$config"
-! run_line ExecStart
+if run_line ExecStart; then echo "the collector accepts a wrong configuration"; exit 1; fi
 repair_case 'a wrong configuration' none
 same_as_before /tmp/good /var/lib/otelcol
 cat /tmp/config >"$config"
@@ -1252,20 +1449,27 @@ test_caddyfile=$(sed '/issuer acme {/,/^[[:space:]]*}$/c\issuer internal' <<<"$c
 grep -Fq 'issuer internal' <<<"$test_caddyfile" || fail "the test replaces the ACME issuer"
 ! grep -Fq 'issuer acme' <<<"$test_caddyfile" || fail "the test replaces every ACME issuer"
 
-# start_edge: start Towonel and Caddy and wait until
-# the hub answers. The variable edge is the container.
-start_edge() {
+# make_edge [docker run options...]: start Towonel and Caddy with the Caddyfile
+# from stdin. /etc/caddy/ca.pem has the text of the variable acme_ca. The
+# variable edge is the container.
+acme_ca=""
+make_edge() {
     local data config
     # The volumes need a name. Podman removes a volume without a name together
     # with the first container that used it.
     data="vps-edge-test-$$-${#volumes[@]}-data"
     config="vps-edge-test-$$-${#volumes[@]}-config"
     volumes+=("$data" "$config")
-    docker run --rm -i --network none --user 0 -v "$config:/etc/caddy" --entrypoint sh \
-        "$towonel_image" -c 'cat >/etc/caddy/Caddyfile' <<<"$test_caddyfile"
-    edge=$(docker run -d --network none "${options[@]}" -v "$data:/data" \
+    docker run --rm -i --network none --user 0 -v "$config:/etc/caddy" --env "CA=$acme_ca" \
+        --entrypoint sh "$towonel_image" -c 'cat >/etc/caddy/Caddyfile; echo "$CA" >/etc/caddy/ca.pem'
+    edge=$(docker run -d "${options[@]}" "$@" -v "$data:/data" \
         -v "$config:/etc/caddy:ro" "$towonel_image")
     containers+=("$edge")
+}
+
+# start_edge: the same, and wait until the hub answers.
+start_edge() {
+    make_edge --network none <<<"$test_caddyfile"
     for _ in $(seq 60); do
         if [ "$(status /v1/health)" = 200 ]; then
             return
@@ -1314,6 +1518,42 @@ expect_blocked() {
     expect 404 "$1"
     ! request "$1" -o /dev/null -D - | grep -i '^via:' >/dev/null || fail "$1 does not reach the hub"
 }
+
+# The first certificate, with the real Caddyfile. Pebble is an ACME server for
+# tests. It connects to port 443 for the TLS-ALPN challenge, so this also tests
+# the split of that port. Renovate does not update this image.
+pebble_image=ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
+pebble=$(docker create --network none --add-host hub.rphilipsen.nl:127.0.0.1 --env PEBBLE_VA_NOSLEEP=1 \
+    "$pebble_image" -config /pebble.json)
+containers+=("$pebble")
+pebble_config='{"pebble": {"listenAddress": "127.0.0.1:14000", "managementListenAddress": "127.0.0.1:15000",
+    "certificate": "test/certs/localhost/cert.pem", "privateKey": "test/certs/localhost/key.pem",
+    "httpPort": 80, "tlsPort": 443}}'
+docker run --rm -i "$IMAGE" bash -c 'cat >/tmp/pebble.json; tar -cC /tmp pebble.json' <<<"$pebble_config" \
+    | docker cp - "$pebble:/"
+acme_ca=$(docker cp "$pebble:/test/certs/pebble.minica.pem" - | tar -xO)
+docker start "$pebble" >/dev/null
+# Pebble must answer before Caddy starts, because Caddy waits a minute after a
+# request that failed.
+docker run --rm --network "container:$pebble" "$IMAGE" \
+    curl -sk --retry 30 --retry-connrefused --retry-delay 1 -o /dev/null https://127.0.0.1:14000/dir \
+    || fail "the ACME test server starts"
+make_edge --network "container:$pebble" --env ACME_DIRECTORY=https://127.0.0.1:14000/dir \
+    --env SSL_CERT_FILE=/etc/caddy/ca.pem <<<"$caddyfile"
+docker exec "$edge" bash -c '
+    root=/data/acme-root.pem
+    curl -sf --cacert /etc/caddy/ca.pem -o "$root" https://127.0.0.1:15000/roots/0 || exit 1
+    for ((i = 0; i < 60; i++)); do
+        status=$(curl -s --max-time 5 --cacert "$root" --resolve hub.rphilipsen.nl:443:127.0.0.1 \
+            -o /dev/null -w "%{http_code}" https://hub.rphilipsen.nl/v1/health)
+        [ "$status" != 200 ] || exit 0
+        sleep 0.5
+    done
+    exit 1' || { docker logs --tail 20 "$pebble" >&2; docker logs --tail 20 "$edge" >&2; fail "Caddy gets a certificate"; }
+echo "ok: Caddy gets its first certificate through port 443"
+docker rm -f "$edge" >/dev/null
+docker rm -f "$pebble" >/dev/null
+acme_ca=""
 
 start_edge
 echo "ok: Towonel and Caddy start with the limits of the Quadlet and without a network"
@@ -1493,15 +1733,22 @@ SCRIPT
 echo "ok: the token is not in the data or the logs"
 
 # The boot check with the real programs. The container has no network, no
-# certificate and no agent. Only the answer of systemctl is not real.
-docker run --rm -i --network "container:$edge" "$IMAGE" bash -euo pipefail -s <<'SCRIPT' \
-    || fail "the boot check accepts Towonel without a network"
+# gateway, no certificate and no agent. Only the answers of systemctl and bootc
+# are not real.
+docker run --rm -i --network "container:$edge" --cap-add NET_ADMIN "$IMAGE" bash -euo pipefail -s <<'SCRIPT' \
+    || fail "the boot check accepts a server without a network"
 mkdir /tmp/stubs
 printf '#!/bin/bash\necho active\n' >/tmp/stubs/systemctl
-chmod +x /tmp/stubs/systemctl
+printf '#!/bin/bash\necho "{\\"status\\": {\\"booted\\": {\\"image\\": {\\"imageDigest\\": \\"sha256:%064d\\"}}}}"\n' 0 \
+    >/tmp/stubs/bootc
+chmod +x /tmp/stubs/systemctl /tmp/stubs/bootc
+ssh-keygen -q -A
+/usr/sbin/sshd
+nft -f /etc/sysconfig/nftables.conf
 PATH=/tmp/stubs:$PATH timeout 20 bash -C /usr/lib/greenboot/check/required.d/10-edge.sh
+nft delete table inet vps_edge
 SCRIPT
-echo "ok: the boot check accepts Towonel without a network"
+echo "ok: the boot check accepts a server without a network"
 
 # stops_with <program>: stop one of the two programs. The container must
 # stop too, also while a client has an open request. systemd then starts both

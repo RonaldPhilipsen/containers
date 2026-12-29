@@ -116,10 +116,137 @@ docker buildx imagetools create --tag ghcr.io/ronaldphilipsen/vps-edge:stable \
     ghcr.io/ronaldphilipsen/vps-edge@sha256:<digest of the older release>
 ```
 
-To install the server, make a disk image with
-`apps/vps-edge/vm/run.sh disk ghcr.io/ronaldphilipsen/vps-edge:stable <file.qcow2>`
-and write it to the disk of the server. This needs only rootless Podman and
-KVM. `apps/vps-edge/scripts/keys.sh` saves and restores the keys of Towonel.
+If the new system does not start at all, the server goes back too: a failure of
+the kernel or of the early boot restarts it, and GRUB uses the old system after
+three failed starts.
+
+The commands below work in fish. Run them in the root folder of this repository.
+First set the address of the server, for example `set server 192.0.2.10`. SSH
+needs the private key of `admin`, so set `IdentityFile` for that address in
+`~/.ssh/config`. The disk image needs only rootless Podman and KVM.
+
+### Install the server
+
+1. Make sure that `stable` exists and is public. After the first release, open the
+   package `vps-edge` on GitHub and set its visibility to public. If that release
+   stopped at the signature test, start a new run of the `Release` workflow on
+   `main` with `app: vps-edge` and `release: true`.
+2. In the netcup panel, set the firewall. The policy `public` accepts TCP 443,
+   UDP 51820, ICMP, ICMPv6, and UDP replies from the ports 53 and 123. netcup
+   drops all other incoming traffic. The policy `ssh-home` accepts TCP 22 from
+   your current home address. Assign it only while you need SSH.
+3. Make the disk image. This checks the signature:
+
+   ```fish
+   apps/vps-edge/vm/run.sh disk ghcr.io/ronaldphilipsen/vps-edge:stable ~/vps-edge.qcow2
+   ```
+
+4. In the netcup panel, upload the file and write it to the disk of the server.
+   **This erases the disk.** Then start the server. The first start makes new
+   keys and a new, empty hub database (`hub.db`).
+5. Log in and look at the state. The new system has a new host key, so first
+   remove an old key of this address. The last command must print `active`:
+
+   ```fish
+   ssh-keygen -R $server
+   ssh admin@$server sudo bootc status
+   ssh admin@$server systemctl is-active greenboot-healthcheck.service
+   ```
+
+6. Make A and AAAA records for the names of the hub and the edge
+   (`TOWONEL_HUB_PUBLIC_URL` and `TOWONEL_EDGE_ADVERTISED_ADDRESSES` in the
+   [Quadlet](apps/vps-edge/rootfs/usr/share/containers/systemd/towonel.container)).
+   Do not use a proxy, for example that of Cloudflare. Then restart Towonel, so
+   that Caddy asks for its certificate now:
+
+   ```fish
+   ssh admin@$server sudo systemctl restart towonel.service
+   curl https://<name of the hub>/v1/health
+   ```
+
+7. Save the keys in 1Password. If you did this before step 6, do it again with
+   `--force`, because Caddy has its ACME account only after step 6:
+
+   ```fish
+   apps/vps-edge/scripts/keys.sh pull $server
+   apps/vps-edge/scripts/keys.sh pull $server --force
+   ```
+
+8. For logs, metrics and traces, put the token in the field `password` of the item
+   `otlp-external-vps` in the vault `Kubernetes`. Then write it to the server.
+   With the same keys, `push` keeps the database:
+
+   ```fish
+   apps/vps-edge/scripts/keys.sh push $server --force
+   ```
+
+9. Make an invite for the agent at home. This prints a secret token:
+
+   ```fish
+   ssh admin@$server 'sudo podman exec towonel sh -c "TOWONEL_OPERATOR_KEY=\$(cat /data/operator.key) towonel invite create --hub-url http://127.0.0.1:8443 --name home --hostnames \"*.<domain>\""'
+   ```
+
+10. Remove the policy `ssh-home` from the server in the netcup panel.
+
+### Recover the server
+
+1. First try the older system. Open the screen of the server in the netcup panel
+   and restart the server. The GRUB menu shows for only one second, so press an
+   arrow key again and again during the start. Choose the second entry. This is
+   not tested on netcup yet. The choice is for one start only. To keep the older
+   system, log in and run `sudo bootc rollback`.
+2. If that does not help, install the server again: steps 2 to 4 above. The
+   firewall and the DNS records stay as they are, if the address is the same.
+3. Restore the keys directly after that. Do it from the home network: the host key
+   of the server is new, so SSH cannot show that you talk to your own server.
+
+   ```fish
+   ssh-keygen -R $server
+   apps/vps-edge/scripts/keys.sh push $server --force
+   ```
+
+   This also writes the token for the telemetry.
+4. The hub database is new, so the old invite does not work. Make a new one
+   (step 9 above) and give it to the agent at home.
+5. Remove the policy `ssh-home`.
+
+### Allow an image again
+
+The server does not install an image again that failed on it. Usually, release a
+new image. If the image was good and the cause is gone, for example a full disk,
+remove the image from both lists. `rpm-ostree` removes the copy of the image that
+the server went back from. Then start the update:
+
+```fish
+set digest sha256:0123...
+ssh admin@$server cat /var/lib/vps-update/rejected /var/lib/vps-update/attempted
+ssh admin@$server sudo sed -i /$digest/d /var/lib/vps-update/rejected /var/lib/vps-update/attempted
+ssh admin@$server sudo rpm-ostree cleanup --rollback
+ssh admin@$server sudo systemctl start bootc-fetch-apply-updates.service
+```
+
+A message about a missing file is not a problem: a file exists only after the first
+entry. If the update works, the server restarts and the connection closes.
+
+### Change the signing key
+
+The server accepts only images with a signature of a key that its running image
+trusts. So change the key in two steps:
+
+1. Release an image that trusts both keys, signed with the **old** key. Add the new
+   public key as `apps/vps-edge/rootfs/usr/share/vps-edge/cosign-new.pub`. In
+   `apps/vps-edge/rootfs/etc/containers/policy.json`, replace the line `keyPath`
+   with this one, and change the same line in `apps/vps-edge/test.sh`:
+
+   ```json
+   "keyPaths": ["/usr/share/vps-edge/cosign.pub", "/usr/share/vps-edge/cosign-new.pub"],
+   ```
+
+2. Wait until the server runs that image (`sudo bootc status`). Only then change
+   the key in the Forgejo secrets, `cosign.pub` and `apps/vps-edge/cosign.pub`.
+   The next image can go back to `keyPath` and one key.
+
+If the key changes first, the server refuses all new images. Then install it again.
 
 ## Workflows
 

@@ -20,7 +20,7 @@ ok() { echo "[$(date +%T)] $vm: ok: $*"; }
 note() { echo "[$(date +%T)] $vm: $*"; }
 
 # root: run the script from stdin as root in the VM
-root() { vm_ssh "$vm" "sudo bash -euo pipefail -s $*"; }
+root() { vm_ssh "$vm" "sudo bash -euo pipefail -s"; }
 
 # check <description>: like root, but stop this part if the script fails
 check() {
@@ -49,17 +49,17 @@ wait_boot() {
     fail "$vm: no answer from SSH in $1 seconds"
 }
 
-# wait_healthy <seconds>: greenboot accepted this boot
+# wait_healthy <seconds>: greenboot accepted this boot. Early in a slow boot, a
+# login can still fail, so that is not an error.
 wait_healthy() {
-    root "$1" <<'SCRIPT' || fail "$vm: greenboot did not accept the boot"
-for ((i = 0; i < $1; i++)); do
-    state=$(systemctl is-active greenboot-healthcheck.service) || true
-    case "$state" in active) exit 0 ;; failed) break ;; esac
-    sleep 1
-done
-systemctl status --no-pager greenboot-healthcheck.service towonel.service || true
-exit 1
-SCRIPT
+    local state end=$((SECONDS + $1))
+    while [ "$SECONDS" -lt "$end" ]; do
+        state=$(vm_ssh "$vm" systemctl is-active greenboot-healthcheck.service 2>/dev/null) || true
+        case "$state" in active) return ;; failed) break ;; esac
+        sleep 1
+    done
+    vm_ssh "$vm" systemctl status --no-pager greenboot-healthcheck.service towonel.service >&2 || true
+    fail "$vm: greenboot did not accept the boot"
 }
 
 # The tunnel to the registry comes up a moment after SSH
@@ -191,6 +191,8 @@ SCRIPT
             || fail "$vm: SSH does not refuse the login ($attempt): $output"
     done
     ok "SSH refuses a password, root, and a key in the home folder (check 2)"
+    # After failed logins, sshd refuses this address for some seconds
+    wait_boot 60 >/dev/null
 
     check "the collector does not start with an empty token, and that is not a failure" <<'SCRIPT'
 [ ! -s /etc/vps-edge/otlp-token ]
@@ -419,10 +421,10 @@ part_offline() {
     update
     monitor "$vm" "set_link nic0 off"
     note "waiting for the rollback without a network"
-    # The kernel writes the path of its system to the serial console: first the
-    # old system, then the bad one a few times, then the old one with a new path.
+    # The kernel writes a line to the serial console at each start: one of the
+    # old system, four of the bad one, and one after the rollback.
     local end=$((SECONDS + 1500))
-    until [ "$(sed -n 's/.*Kernel command line: .*ostree=\([^ ]*\).*/\1/p' "$WORK/vm/$vm/serial.log" | tr -d '\r' | uniq | wc -l)" = 3 ]; do
+    until [ "$(grep -c 'Kernel command line: ' "$WORK/vm/$vm/serial.log")" -ge 6 ]; do
         [ "$SECONDS" -lt "$end" ] || fail "$vm: no rollback in 25 minutes"
         sleep 5
     done
@@ -433,10 +435,174 @@ part_offline() {
     offline_boot "the old image finds its Towonel image after a rollback without a network"
 }
 
-# The second round of the test adds this part: the data of the collector
-# arrives at a local receiver.
+# start_receiver: the receiver at home, next to the VM. It writes all data to a
+# file and refuses a wrong token.
+start_receiver() {
+    podman exec -d --env "TOKEN=$token" --env "CONFIG=$receiver_config" "$prefix-$vm" \
+        bash -c 'echo $$ >/tmp/receiver.pid; exec otelcol-contrib --config=env:CONFIG >>/tmp/receiver.log 2>&1'
+}
+stop_receiver() { in_vm_container "$vm" bash -c 'kill "$(cat /tmp/receiver.pid)"'; }
+receiver_config='
+extensions:
+  bearertokenauth:
+    token: ${env:TOKEN}
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4319
+        auth:
+          authenticator: bearertokenauth
+exporters:
+  file:
+    path: /tmp/received.json
+    append: true
+service:
+  extensions: [bearertokenauth]
+  pipelines:
+    logs: {receivers: [otlp], exporters: [file]}
+    metrics: {receivers: [otlp], exporters: [file]}
+    traces: {receivers: [otlp], exporters: [file]}
+  telemetry: {metrics: {level: none}}'
+
+# received <jq filter>: as in test.sh. logs, metrics and spans give one object
+# for each item that arrived. The last line can be incomplete.
+received() {
+    in_vm_container "$vm" bash -c 'sed "\$!b;/}\$/!d" /tmp/received.json | jq -nc "$1"' - '
+        def attributes: map({key, value: (.value | to_entries[0].value)}) | from_entries;
+        [inputs] as $all
+        | def logs: $all[].resourceLogs[]? | (.resource.attributes | attributes) as $resource
+            | .scopeLogs[].logRecords[] | {$resource, attributes: ((.attributes // []) | attributes),
+                severity: .severityNumber, body: ((.body // {"": ""}) | to_entries[0].value | tostring)};
+          def metrics: $all[].resourceMetrics[]? | (.resource.attributes | attributes) as $resource
+            | .scopeMetrics[].metrics[] | .name as $name | (.gauge // .sum // empty).dataPoints[]
+            | {$resource, $name, value: (.asDouble // .asInt), time: (.timeUnixNano | tonumber / 1e9)};
+          def spans: $all[].resourceSpans[]? | (.resource.attributes | attributes) as $resource
+            | .scopeSpans[].spans[] | {$resource, name};
+        '"$1"
+}
+# arrives <seconds> <description> <jq filter that gives true>
+arrives() {
+    local end=$((SECONDS + $1))
+    while [ "$SECONDS" -lt "$end" ]; do
+        [ "$(received "$3" 2>/dev/null)" != true ] || return 0
+        sleep 2
+    done
+    vm_ssh "$vm" sudo journalctl -b --no-pager -n 20 -u otelcol.service >&2 || true
+    in_vm_container "$vm" tail -n 10 /tmp/receiver.log >&2 || true
+    fail "$vm: $2 does not arrive"
+}
+
+# Check 10. The collector is the real one, only with another address.
 part_telemetry() {
-    note "not tested yet: the data of otelcol.service (check 10)"
+    start "$vm" "$firmware"
+    boot=$(wait_boot 180)
+    wait_healthy 150
+    wait_registry
+    local token directory since
+    token=$(openssl rand -hex 32)
+    start_receiver
+    check "the collector does not start with an empty token, and that is not a failure" <<'SCRIPT'
+[ ! -s /etc/vps-edge/otlp-token ]
+systemctl start otelcol.service
+[ "$(systemctl show -P ActiveState otelcol.service)" = inactive ]
+[ "$(systemctl show -P ConditionResult otelcol.service)" = no ]
+[ -z "$(systemctl list-units --failed --plain --no-legend)" ]
+SCRIPT
+    vm_ssh "$vm" "sudo bash -c 'cat >/etc/vps-edge/otlp-token'" <<<"$token"
+    check "the collector starts with a token and has its limits" <<'SCRIPT'
+mkdir -p /etc/systemd/system/otelcol.service.d
+cat >/etc/systemd/system/otelcol.service.d/vm-test.conf <<'CONF'
+[Service]
+ExecStart=
+ExecStart=/usr/bin/otelcol-contrib --config=/usr/share/vps-edge/otelcol.yaml "--config=yaml:exporters::otlp_http::endpoint: http://127.0.0.1:4319"
+CONF
+systemctl daemon-reload
+systemctl start otelcol.service
+sleep 8
+[ "$(systemctl is-active otelcol.service)" = active ]
+[ "$(systemctl show -P NRestarts otelcol.service)" = 0 ]
+[ "$(stat -c '%U:%G %a' /etc/vps-edge/otlp-token)" = 'root:otelcol 640' ]
+[ "$(systemctl show -P MemoryMax otelcol.service)" = 268435456 ]
+[ "$(systemctl show -P CPUQuotaPerSecUSec otelcol.service)" = 500ms ]
+[ "$(cat /sys/fs/cgroup/system.slice/otelcol.service/memory.max)" = 268435456 ]
+systemd-run -q --unit=vm-line echo vm-line-1
+SCRIPT
+    # A name that no agent serves gives one span
+    in_vm_container "$vm" bash -c 'openssl s_client -connect 127.0.0.1:4443 -servername other.rphilipsen.nl </dev/null >/dev/null 2>&1 || true'
+    arrives 60 "a journal line with its unit" 'any(logs; .body == "vm-line-1" and .attributes["systemd.unit"] == "vm-line.service")'
+    arrives 60 "the span of a connection" 'any(spans; .name == "conn" and .resource["service.name"] == "towonel")'
+    arrives 150 "a metric of the server" 'any(metrics; .name == "node_load1" and .resource["host.name"] == "vps-edge")'
+    arrives 90 "a metric of Towonel" 'any(metrics; .name | startswith("towonel_edge_"))'
+    [ "$(received '[logs | select(.attributes["syslog.identifier"] == "otelcol-contrib")] | length')" = 0 ] \
+        || fail "$vm: the collector sends its own lines"
+    [ "$(received '[logs | select(.attributes["systemd.unit"] == "towonel.service" and (.body | startswith("{\"timestamp\":")))] | length')" = 0 ] \
+        || fail "$vm: lines of Towonel arrive two times"
+    ok "a journal line, a metric and a span arrive (check 10)"
+
+    check "the collector starts again after a crash" <<'SCRIPT'
+old=$(systemctl show -P MainPID otelcol.service)
+systemctl kill -s KILL --kill-whom=main otelcol.service
+sleep 12
+[ "$(systemctl is-active otelcol.service)" = active ]
+[ "$(systemctl show -P MainPID otelcol.service)" != "$old" ]
+[ "$(systemctl show -P NRestarts otelcol.service)" -ge 1 ]
+# A signal is not an exit code, so the repair program has nothing to do
+[ -z "$(journalctl -b --no-pager -o cat -t otelcol-repair)" ]
+SCRIPT
+    for directory in queue position; do
+        check "the collector recovers from a damaged file in $directory" <<SCRIPT
+directory=$directory
+$(cat <<'BODY'
+systemctl stop otelcol.service
+since=$(date +%s)
+ls -l "/var/lib/otelcol/$directory"
+truncate -s 4096 "/var/lib/otelcol/$directory"/*
+systemctl start otelcol.service || true
+sleep 90
+pid=$(systemctl show -P MainPID otelcol.service)
+sleep 15
+journalctl --no-pager --since "@$since" -u otelcol.service -t otelcol-repair -o cat | cut -c1-300
+[ "$(systemctl is-active otelcol.service)" = active ]
+[ "$pid" != 0 ] && [ "$pid" = "$(systemctl show -P MainPID otelcol.service)" ]
+[ "$(journalctl --no-pager --since "@$since" -t otelcol-repair -o cat | grep -Fxc "otelcol-repair: removed /var/lib/otelcol/$directory, because a file in it was damaged")" = 1 ]
+[ "$(ls /var/lib/otelcol)" = $'position\nqueue' ]
+systemd-cat -t vm-test echo "after-damage-$directory"
+BODY
+)
+SCRIPT
+        arrives 60 "a line after the damage in $directory" "any(logs; .body == \"after-damage-$directory\")"
+        # Without its position in the journal, the collector starts at the end.
+        # Then the lines from before that start stay on this server.
+        [ "$directory" = position ] \
+            || arrives 60 "the line of the repair program" 'any(logs; .body | contains("removed /var/lib/otelcol/queue"))'
+    done
+
+    note "restart of the server while the receiver is down"
+    stop_receiver
+    since=$(vm_ssh "$vm" date +%s)
+    # A scrape comes each 60 seconds
+    sleep 65
+    root <<'SCRIPT' || true
+echo before-reboot-1 | systemd-cat -t vm-test
+sleep 5
+systemctl stop otelcol.service
+echo before-reboot-2 | systemd-cat -t vm-test
+systemctl reboot
+SCRIPT
+    boot=$(wait_boot 180 "$boot")
+    local started
+    started=$(vm_ssh "$vm" date -d "'$(vm_ssh "$vm" uptime -s)'" +%s)
+    start_receiver
+    wait_healthy 150
+    arrives 120 "a line from before the restart" 'any(logs; .body == "before-reboot-1")'
+    arrives 120 "a line from between the stop of the collector and the restart" 'any(logs; .body == "before-reboot-2")'
+    arrives 120 "a metric from before the restart" \
+        "any(metrics; .name == \"node_load1\" and .time > $since and .time < $started)"
+    ok "the lines and metrics from before a restart arrive"
+    no_failures "with the collector"
+    note "memory with the collector after $(vm_ssh "$vm" cut -d. -f1 /proc/uptime) seconds:"
+    vm_ssh "$vm" 'free -m; systemctl show -P MemoryCurrent otelcol.service; sudo du -sh /var/lib/otelcol'
 }
 
 part_static() {

@@ -70,10 +70,15 @@ RUN \
     && [ "$(grep -c '^Image=' "${quadlet}")" = 1 ] \
     && grep -Eq '^Image=[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+@sha256:[0-9a-f]{64}$' "${quadlet}"
 
+# If the boot counter ends and there is only one image, GRUB starts its second
+# menu entry. In UEFI mode that would be the firmware settings, which wait for a
+# person. Without this entry, GRUB starts the image again.
+RUN rm /usr/lib/bootupd/grub2-static/configs.d/30_uefi-firmware.cfg
+
 # Git does not keep the exact file modes, so set those that matter.
 RUN \
     chmod 0750 /etc/sudoers.d \
-    && chmod 0755 /usr/libexec/vps-update /usr/libexec/vps-reject-image /usr/libexec/otelcol-repair \
+    && chmod 0755 /usr/libexec/vps-update /usr/libexec/vps-reject-image /usr/libexec/vps-grubenv /usr/libexec/vps-check-install /usr/libexec/otelcol-repair \
     && chmod 0440 /etc/sudoers.d/vps-edge \
     && chmod 0644 /usr/share/vps-edge/authorized_keys /usr/share/vps-edge/cosign.pub \
     && chmod 0600 /etc/NetworkManager/system-connections/vps-edge.nmconnection \
