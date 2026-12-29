@@ -6,12 +6,16 @@
 #                                      install the first one on a disk
 #   run.sh disk <image> <file.qcow2>   install an image from a registry on a
 #                                      disk for the VPS. This checks the
-#                                      signature with cosign.pub.
+#                                      signature with cosign.pub. The VPS then
+#                                      follows the tag stable of that image.
 #   run.sh start <name> <bios|uefi>    start a VM from the test disk
 #   run.sh ssh <name> [command...]     run a command as admin in the VM
 #   run.sh stop <name>                 stop the VM and delete its disk
 #   run.sh clean                       delete all VMs, images and files of
 #                                      this program
+#
+# VPS_EDGE_VM_PREFIX and VPS_EDGE_VM_DIR give other names to the containers,
+# the images and the folder, so that two tests can run at the same time.
 #
 # Each VM runs in its own container without a network, so nothing in a VM can
 # reach the internet or the workstation. The container also has the registry,
@@ -34,7 +38,7 @@ WORK=${VPS_EDGE_VM_DIR:-$APP_DIR/../../.cache/vps-edge-vm}
 mkdir -p "$WORK"
 WORK=$(cd "$WORK" && pwd)
 
-prefix=vps-edge-vm
+prefix=${VPS_EDGE_VM_PREFIX:-vps-edge-vm}
 # Only committed files are in the test images. This can be another commit.
 revision=${VPS_EDGE_REV:-HEAD}
 runner=localhost/$prefix-runner
@@ -61,17 +65,19 @@ in_runner() {
         -v "$WORK:/work" -v "$VM_DIR:/vm:ro" "${options[@]}" "$runner" "$@"
 }
 
+# The digests are important: this container checks the signature of the disk
+# for the real server.
 build_runner() {
     say "building the container with QEMU"
     podman build -q -t "$runner" - >/dev/null <<'DOCKERFILE'
-FROM quay.io/fedora/fedora:45
+FROM quay.io/fedora/fedora:45@sha256:41860454cf28c8c6a5b4196c2c828efecd5dec39ece2969a295dbb700d11895c
 RUN dnf -y install --setopt=install_weak_deps=False qemu-system-x86-core qemu-img \
         qemu-device-display-virtio-vga edk2-ovmf openssh-clients sshpass skopeo e2fsprogs \
         jq openssl chrony dnsmasq curl iproute socat \
     && dnf clean all
-COPY --from=ghcr.io/sigstore/cosign/cosign:v3.1.7 /ko-app/cosign /usr/bin/cosign
-COPY --from=docker.io/library/registry:3 /bin/registry /usr/bin/registry
-COPY --from=docker.io/otel/opentelemetry-collector-contrib:0.167.0 /otelcol-contrib /usr/bin/otelcol-contrib
+COPY --from=ghcr.io/sigstore/cosign/cosign:v3.1.7@sha256:14c59b6bf8c81a92558aef3628978860e0ca4997797cff8d1bb363d61266134d /ko-app/cosign /usr/bin/cosign
+COPY --from=docker.io/library/registry:3@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586 /bin/registry /usr/bin/registry
+COPY --from=docker.io/otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0 /otelcol-contrib /usr/bin/otelcol-contrib
 DOCKERFILE
 }
 
@@ -250,12 +256,14 @@ build() {
 }
 
 # disk <image> <file.qcow2>: the disk of the VPS. It has the image of the
-# registry without a change. The VPS then follows the same name for updates.
+# registry without a change. For updates, the VPS always follows the tag stable
+# of the same name, also if the disk has the image of another tag: the tag of a
+# version never changes, so a server that follows it gets no updates.
 disk() {
     local image=$1 file name towonel_image
     file=$(realpath "$2")
     name=${image%:*}
-    [[ "$image" == */*:* ]] || fail "use the name of an image with its tag"
+    [[ "$image" == */*:* && "$image" != *@* ]] || fail "use the name of an image with its tag and no digest"
     build_runner
     rm -rf "$WORK/oci-release"
     say "downloading $image and checking its signature"
@@ -274,9 +282,9 @@ SCRIPT
     NETWORK=pasta in_runner skopeo copy -q --preserve-digests \
         "docker://${towonel_image%%[:@]*}@${towonel_image##*@}" oci:/work/oci-release:towonel
     build_installer "localhost/$prefix:release"
-    OCI=oci-release install_disk system towonel "$image" release.qcow2
+    OCI=oci-release install_disk system towonel "$name:stable" release.qcow2
     mv "$WORK/release.qcow2" "$file"
-    say "$file is ready. Its system image is $(in_runner skopeo inspect --raw oci:/work/oci-release:system | sha256sum | cut -d' ' -f1)"
+    say "$file is ready. Its system image is $(in_runner skopeo inspect --raw oci:/work/oci-release:system | sha256sum | cut -d' ' -f1). It follows $name:stable"
 }
 
 # in_vm_container <VM> <command...>: run a command next to the VM

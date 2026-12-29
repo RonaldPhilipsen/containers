@@ -15,8 +15,6 @@
 # shellcheck disable=SC1091,SC2016,SC2034,SC2154
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/run.sh"
-prefix=${VPS_EDGE_VM_PREFIX:-$prefix}
-runner=localhost/$prefix-runner
 
 # The bad images, see build_bad_images. All but the last one do not start.
 bad_images=(init initramfs disk mount emergency nossh)
@@ -109,6 +107,7 @@ for ((i = 0; i < 150; i++)); do
     case "$state" in active) break ;; failed) systemctl status --no-pager greenboot-healthcheck.service; exit 1 ;; esac
     sleep 1
 done
+[ "$state" = active ] || { echo "greenboot is $state after 150 seconds"; exit 1; }
 [ "$(cat /usr/share/vps-edge/vm-test)" = "$1" ] || { cat /usr/share/vps-edge/vm-test; exit 1; }
 [ "$(systemctl is-active towonel.service)" = active ]
 [ "$(grub2-editenv list)" = boot_success=1 ] || { grub2-editenv list; exit 1; }

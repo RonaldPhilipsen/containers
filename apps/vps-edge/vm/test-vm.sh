@@ -109,8 +109,12 @@ SCRIPT
         sleep 5
     fi
 }
+# update_log: the lines of the last run of vps-update, and not of earlier runs
 update_log() {
-    vm_ssh "$vm" sudo journalctl --no-pager -o cat -n 40 -u bootc-fetch-apply-updates.service
+    root <<'SCRIPT'
+id=$(systemctl show -P InvocationID bootc-fetch-apply-updates.service)
+journalctl --no-pager -o cat -n 40 -u bootc-fetch-apply-updates.service "_SYSTEMD_INVOCATION_ID=${id:?}"
+SCRIPT
 }
 # no_restart <boot ID>
 no_restart() { [ "$(wait_boot 60)" = "$1" ] || fail "$vm: the server restarted"; }
@@ -133,6 +137,21 @@ failed=\$(systemctl list-units --failed --plain --no-legend)
 [ -n "\$(journalctl -b --no-pager -n 1 -o cat _TRANSPORT=audit)" ] || { echo "no audit messages"; exit 1; }
 denials=\$($print_denials)
 [ -z "\$denials" ] || { echo "\$denials"; exit 1; }
+SCRIPT
+}
+
+# login <port in the VM> <"user method">: log in without the configuration of
+# the test, and print the name of the user
+login() {
+    # shellcheck disable=SC2086 # two words: the user and the method
+    in_vm_container "$vm" bash -s -- "$1" $2 <<'SCRIPT'
+options=(-F none -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o IdentitiesOnly=yes)
+[ "$1" = 22 ] || options+=(-o "ProxyCommand=ssh -F /tmp/ssh.conf -W 127.0.0.1:$1 vm")
+case "$3" in
+    password) sshpass -p vm-test ssh "${options[@]}" -o PubkeyAuthentication=no "$2@127.0.0.1" id -un ;;
+    key) ssh "${options[@]}" -o BatchMode=yes -i /tmp/key "$2@127.0.0.1" id -un ;;
+    other) ssh "${options[@]}" -o BatchMode=yes -i /tmp/other "$2@127.0.0.1" id -un ;;
+esac
 SCRIPT
 }
 
@@ -170,23 +189,49 @@ echo "$open"
 SCRIPT
     # Make the attempts as strong as possible: both users have a password and
     # a key in their own authorized_keys.
-    root <<'SCRIPT'
+    local keys attempt output
+    keys=$(in_vm_container "$vm" bash -euo pipefail -c '
+        ssh-keygen -q -t ed25519 -N "" -C "" -f /tmp/other
+        cat /tmp/other.pub
+        ssh-keygen -y -f /tmp/key')
+    [ "$(grep -c '^ssh-ed25519 ' <<<"$keys")" = 2 ] || fail "$vm: there are no two keys for the logins"
+    # A second sshd on port 2022 accepts everything. If it accepts the four
+    # logins, then the rules of the real sshd are what refuses them.
+    check "a second sshd without the rules of the image runs" <<SCRIPT
+keys='$keys'
+$(cat <<'BODY'
 printf 'admin:vm-test\nroot:vm-test\n' | chpasswd
+for user in root admin; do
+    home=$(getent passwd "$user" | cut -d: -f6)
+    install -d -m 700 -o "$user" -g "$user" "$home/.ssh"
+    printf '%s\n' "$keys" >"$home/.ssh/authorized_keys"
+    chown "$user:$user" "$home/.ssh/authorized_keys"
+    chmod 600 "$home/.ssh/authorized_keys"
+    restorecon -R "$home/.ssh"
+done
+cat >/run/vm-test-sshd.conf <<'CONF'
+Port 2022
+ListenAddress 127.0.0.1
+PidFile /run/vm-test-sshd.pid
+HostKey /etc/ssh/ssh_host_ed25519_key
+UsePAM yes
+PermitRootLogin yes
+PasswordAuthentication yes
+CONF
+/usr/sbin/sshd -f /run/vm-test-sshd.conf
+BODY
+)
 SCRIPT
-    in_vm_container "$vm" bash -c 'ssh-keygen -q -t ed25519 -N "" -f /tmp/other; cat /tmp/other.pub /tmp/key.pub 2>/dev/null || true; ssh-keygen -y -f /tmp/key' \
-        | vm_ssh "$vm" sudo bash -c "'cat >/tmp/keys; install -d -m 700 /root/.ssh; install -d -m 700 -o admin -g admin /var/home/admin/.ssh; install -m 600 /tmp/keys /root/.ssh/authorized_keys; install -m 600 -o admin -g admin /tmp/keys /var/home/admin/.ssh/authorized_keys; restorecon -R /root/.ssh /var/home/admin/.ssh'"
-    local attempt output
     for attempt in "admin password" "root password" "root key" "admin other"; do
-        # shellcheck disable=SC2086 # two words: the user and the method
-        output=$(in_vm_container "$vm" bash -s -- ${attempt} <<'SCRIPT' 2>&1
-options=(-F none -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o IdentitiesOnly=yes)
-case "$2" in
-    password) sshpass -p vm-test ssh "${options[@]}" -o PubkeyAuthentication=no "$1@127.0.0.1" id ;;
-    key) ssh "${options[@]}" -o BatchMode=yes -i /tmp/key "$1@127.0.0.1" id ;;
-    other) ssh "${options[@]}" -o BatchMode=yes -i /tmp/other "$1@127.0.0.1" id ;;
-esac
+        output=$(login 2022 "$attempt" 2>&1) || fail "$vm: this login never works, so it tests nothing ($attempt): $output"
+        [ "$output" = "${attempt% *}" ] || fail "$vm: another user than expected ($attempt): $output"
+    done
+    root <<'SCRIPT'
+kill "$(cat /run/vm-test-sshd.pid)"
 SCRIPT
-) && fail "$vm: SSH accepts: $attempt"
+    ok "that sshd accepts a password, root, and a key in the home folder"
+    for attempt in "admin password" "root password" "root key" "admin other"; do
+        output=$(login 22 "$attempt" 2>&1) && fail "$vm: SSH accepts: $attempt"
         [[ "$output" == *"Permission denied (publickey)."* ]] \
             || fail "$vm: SSH does not refuse the login ($attempt): $output"
     done
@@ -227,12 +272,15 @@ part_update() {
     wait_healthy 150
     wait_registry
 
+    local tag message
     for tag in unsigned wrongkey; do
+        message="signature was required"
+        [ "$tag" = unsigned ] || message="signature verification failed"
         publish "$tag"
         update
         no_restart "$boot"
         [ "$status" = 1 ] || { update_log; fail "$vm: vps-update accepts the image $tag"; }
-        update_log | grep -E 'signature was required|signature verification failed|rejected by policy' \
+        update_log | grep -F "$message" \
             || { update_log; fail "$vm: another error, not the signature"; }
         is_running v1
         [ "$(image staged)" = null ] || fail "$vm: the image $tag waits for a restart"
@@ -265,7 +313,8 @@ digest=$(sed -n 's/^Image=.*@//p' /usr/share/containers/systemd/towonel.containe
 podman --storage-opt additionalimagestore=/usr/lib/bootc/storage images --digests | grep -F "$digest"
 [ "$(podman --storage-opt additionalimagestore=/usr/lib/bootc/storage inspect --format '{{.ImageDigest}}' towonel)" = "$digest" ]
 # The storage of Podman itself is empty, so bootc made the download
-[ -z "$(podman images --quiet)" ] || { podman images; echo "Podman had to download Towonel at the start"; exit 1; }
+images=$(podman images --quiet)
+[ -z "$images" ] || { podman images; echo "Podman had to download Towonel at the start"; exit 1; }
 SCRIPT
     wait_registry
     update
@@ -363,7 +412,8 @@ SCRIPT
     ok "a newer image is installed after a rollback"
     no_failures "after all updates"
     check "no boot had to download Towonel" <<'SCRIPT'
-[ -z "$(podman images --quiet)" ] || { podman images; exit 1; }
+images=$(podman images --quiet)
+[ -z "$images" ] || { podman images; exit 1; }
 SCRIPT
 }
 
@@ -375,11 +425,14 @@ up=$(journalctl -b -o short-monotonic --no-pager -u NetworkManager | sed -n 's/^
 ready=$(systemctl show -P ActiveEnterTimestampMonotonic greenboot-healthcheck.service)
 towonel=$(systemctl show -P ActiveEnterTimestampMonotonic towonel.service)
 echo "network after ${up:?} s, greenboot after $((ready / 1000000)) s, towonel after $((towonel / 1000000)) s"
-[ "$ready" -gt 0 ] && [ "$towonel" -gt 0 ]
+[ "$ready" -gt 0 ]
+[ "$towonel" -gt 0 ]
 [ "$((ready / 1000000))" -lt "$up" ]
 [ "$(systemctl is-active towonel.service)" = active ]
 [ "$(systemctl show -P NRestarts towonel.service)" = 0 ]
-if journalctl -b --no-pager -o cat -u towonel.service | grep -F 'Trying to pull'; then exit 1; fi
+log=$(journalctl -b --no-pager -o cat -u towonel.service)
+[ -n "$log" ]
+if grep -F 'Trying to pull' <<<"$log"; then exit 1; fi
 [ "$(grub2-editenv list)" = boot_success=1 ]
 SCRIPT
 }
@@ -422,9 +475,10 @@ part_offline() {
     monitor "$vm" "set_link nic0 off"
     note "waiting for the rollback without a network"
     # The kernel writes a line to the serial console at each start: one of the
-    # old system, four of the bad one, and one after the rollback.
+    # old system, three of the bad one, because vps-update sets boot_counter=2,
+    # and one after the rollback.
     local end=$((SECONDS + 1500))
-    until [ "$(grep -c 'Kernel command line: ' "$WORK/vm/$vm/serial.log")" -ge 6 ]; do
+    until [ "$(grep -c 'Kernel command line: ' "$WORK/vm/$vm/serial.log")" -ge 5 ]; do
         [ "$SECONDS" -lt "$end" ] || fail "$vm: no rollback in 25 minutes"
         sleep 5
     done
@@ -507,7 +561,8 @@ part_telemetry() {
 systemctl start otelcol.service
 [ "$(systemctl show -P ActiveState otelcol.service)" = inactive ]
 [ "$(systemctl show -P ConditionResult otelcol.service)" = no ]
-[ -z "$(systemctl list-units --failed --plain --no-legend)" ]
+failed=$(systemctl list-units --failed --plain --no-legend)
+[ -z "$failed" ]
 SCRIPT
     vm_ssh "$vm" "sudo bash -c 'cat >/etc/vps-edge/otlp-token'" <<<"$token"
     check "the collector starts with a token and has its limits" <<'SCRIPT'
@@ -548,7 +603,8 @@ sleep 12
 [ "$(systemctl show -P MainPID otelcol.service)" != "$old" ]
 [ "$(systemctl show -P NRestarts otelcol.service)" -ge 1 ]
 # A signal is not an exit code, so the repair program has nothing to do
-[ -z "$(journalctl -b --no-pager -o cat -t otelcol-repair)" ]
+lines=$(journalctl -b --no-pager -o cat -t otelcol-repair)
+[ -z "$lines" ]
 SCRIPT
     for directory in queue position; do
         check "the collector recovers from a damaged file in $directory" <<SCRIPT
@@ -564,7 +620,8 @@ pid=$(systemctl show -P MainPID otelcol.service)
 sleep 15
 journalctl --no-pager --since "@$since" -u otelcol.service -t otelcol-repair -o cat | cut -c1-300
 [ "$(systemctl is-active otelcol.service)" = active ]
-[ "$pid" != 0 ] && [ "$pid" = "$(systemctl show -P MainPID otelcol.service)" ]
+[ "$pid" != 0 ]
+[ "$pid" = "$(systemctl show -P MainPID otelcol.service)" ]
 [ "$(journalctl --no-pager --since "@$since" -t otelcol-repair -o cat | grep -Fxc "otelcol-repair: removed /var/lib/otelcol/$directory, because a file in it was damaged")" = 1 ]
 [ "$(ls /var/lib/otelcol)" = $'position\nqueue' ]
 systemd-cat -t vm-test echo "after-damage-$directory"
