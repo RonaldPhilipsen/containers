@@ -102,7 +102,10 @@ for line in \
     'authorizedkeyscommand none' \
     'authenticationmethods publickey' \
     'gssapiauthentication no' \
-    'x11forwarding no'; do
+    'x11forwarding no' \
+    'allowtcpforwarding no' \
+    'allowagentforwarding no' \
+    'maxauthtries 3'; do
     grep -Fxi "$line" <<<"$config" || { echo "sshd has no line: $line"; exit 1; }
 done
 keys=/usr/share/vps-edge/authorized_keys

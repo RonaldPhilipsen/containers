@@ -146,7 +146,8 @@ login() {
     # shellcheck disable=SC2086 # two words: the user and the method
     in_vm_container "$vm" bash -s -- "$1" $2 <<'SCRIPT'
 options=(-F none -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o IdentitiesOnly=yes)
-[ "$1" = 22 ] || options+=(-o "ProxyCommand=ssh -F /tmp/ssh.conf -W 127.0.0.1:$1 vm")
+# sshd in the VM does not forward this port, so bash in the VM connects to it
+[ "$1" = 22 ] || options+=(-o "ProxyCommand=ssh -F /tmp/ssh.conf vm 'exec 3<>/dev/tcp/127.0.0.1/$1; cat <&3 & cat >&3'")
 case "$3" in
     password) sshpass -p vm-test ssh "${options[@]}" -o PubkeyAuthentication=no "$2@127.0.0.1" id -un ;;
     key) ssh "${options[@]}" -o BatchMode=yes -i /tmp/key "$2@127.0.0.1" id -un ;;

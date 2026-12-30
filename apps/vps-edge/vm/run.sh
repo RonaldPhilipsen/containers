@@ -23,7 +23,9 @@
 #
 # The test images are the real image with these changes:
 #   - IMAGE_REF and COSIGN_PUB have test values (build arguments)
-#   - authorized_keys has a test key, but the rules of sshd are the same
+#   - authorized_keys has a test key
+#   - sshd lets the test forward two ports to the VM. The other rules of sshd
+#     are the same.
 #   - Podman accepts the local registry without TLS, also as a mirror of the
 #     registry of Towonel
 #   - ACME_DIRECTORY is an address where nothing listens
@@ -129,11 +131,18 @@ location = "git.ow-ops.eu"
 location = "$registry"
 insecure = true
 CONF
+    # sshd uses the first value that it reads, so this file comes before
+    # 10-vps-edge.conf. The ports are those of the tunnel in "start".
+    cat >"$context/test/sshd.conf" <<'CONF'
+AllowTcpForwarding remote
+PermitListen 127.0.0.1:5055 127.0.0.1:4319
+CONF
     podman build -q -t "localhost/$prefix:base" -f - "$context/test" >/dev/null <<DOCKERFILE
 FROM localhost/$prefix:real
 COPY authorized_keys /usr/share/vps-edge/authorized_keys
 COPY registries.conf /etc/containers/registries.conf.d/vm-test.conf
-RUN chmod 0644 /usr/share/vps-edge/authorized_keys \
+COPY sshd.conf /etc/ssh/sshd_config.d/05-vm-test.conf
+RUN chmod 0644 /usr/share/vps-edge/authorized_keys /etc/ssh/sshd_config.d/05-vm-test.conf \
     && install -d -m 0750 -g otelcol /etc/vps-edge \
     && echo ACME_DIRECTORY=https://127.0.0.1:14000/dir >/etc/vps-edge/towonel.env \
     && chmod 0600 /etc/vps-edge/towonel.env

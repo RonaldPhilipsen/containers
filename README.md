@@ -123,7 +123,9 @@ three failed starts.
 The commands below work in fish. Run them in the root folder of this repository.
 First set the address of the server, for example `set server 192.0.2.10`. SSH
 needs the private key of `admin`, so set `IdentityFile` for that address in
-`~/.ssh/config`. The disk image needs only rootless Podman and KVM.
+`~/.ssh/config`. Also set `IdentitiesOnly yes`: the server closes the connection
+after three wrong keys, and an SSH agent can offer more. The disk image needs only
+rootless Podman and KVM.
 
 ### Install the server
 
