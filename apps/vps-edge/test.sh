@@ -177,6 +177,13 @@ grep -Fx 'net.ipv6.conf.all.forwarding = 1' <<<"$config"
 if grep -E '^net\.ipv4\.(ip_forward|conf\.all\.forwarding) *= *1' <<<"$config"; then exit 1; fi
 SCRIPT
 
+check "the server ignores ICMP redirects" <<'SCRIPT'
+config=$(systemd-analyze cat-config sysctl.d)
+grep -Fx 'net.ipv4.conf.*.accept_redirects = 0' <<<"$config"
+grep -Fx 'net.ipv6.conf.*.accept_redirects = 0' <<<"$config"
+if grep -E '^-?net\.ipv[46]\.conf\..*\.accept_redirects *= *1' <<<"$config"; then exit 1; fi
+SCRIPT
+
 # "wg-quick strip" reads the file as "wg-quick up" does. It prints only the
 # lines for WireGuard itself.
 check "the tunnel accepts only the server at home, and its files are private" <<'SCRIPT'

@@ -730,6 +730,10 @@ ip -6 route show "$block" | grep '^unreachable .* metric 4096 '
 # The server forwards IPv6 only, and keeps its way to the internet
 [ "$(sysctl -n net.ipv6.conf.all.forwarding)" = 1 ]
 if sysctl -a 2>/dev/null | grep -E '^net\.ipv4\.(ip_forward|conf\..*\.forwarding) = 1'; then exit 1; fi
+# No interface accepts an ICMP redirect, also not the tunnel that comes later
+[ "$(sysctl -n net.ipv4.conf.wg-home.accept_redirects)" = 0 ]
+[ "$(sysctl -n net.ipv6.conf.wg-home.accept_redirects)" = 0 ]
+if sysctl -a 2>/dev/null | grep -E '^net\.ipv[46]\.conf\..*\.accept_redirects = 1'; then exit 1; fi
 ip -6 route get 2620:fe::fe | grep ' via fe80::1 .* src 2a0a:4cc0:c1:3c1d:4867:6aff:fe8b:e7ba '
 if journalctl --no-pager -o cat | grep -Ff wg-home.key >/dev/null; then echo "the journal has the private key"; exit 1; fi
 SCRIPT
