@@ -767,6 +767,8 @@ ip -n internet addr add 2001:db8:1::2/64 dev eth0 nodad
 ip -n internet link set lo up
 ip -n internet link set eth0 up
 ip -n internet -6 route add default via 2001:db8:1::1
+ip addr add 198.51.100.1/24 dev vt-internet
+ip -n internet addr add 198.51.100.2/24 dev eth0
 wg set wg-home peer "$(wg show wg-home peers)" remove
 wg set wg-home peer "$(wg pubkey <home.key)" allowed-ips 2a03:4000:20:367::/64,10.255.255.2/32
 ip -n home link add wg-vps mtu 1420 type wireguard
@@ -864,6 +866,28 @@ all_closed
 wg set wg-home peer "$home_peer" allowed-ips "$tunnel_ips"
 for address in 172.16.50.10 10.255.255.9; do ip route del "$address/32" dev wg-home; done
 ip -n home route del 159.195.20.131/32 dev wg-vps
+SCRIPT
+    check "the internet reaches HTTPS on the server, but not SSH" <<'SCRIPT'
+connect() {
+    timeout 4 ip netns exec internet bash -c "exec 3<>/dev/tcp/$1/$2" && result=open || result=closed
+    echo "$1 port $2: $result"
+}
+ip -n internet route add 10.255.255.1/32 via 198.51.100.1
+for address in 198.51.100.1 2001:db8:1::1 10.255.255.1; do
+    connect "$address" 443
+    [ "$result" = open ]
+    connect "$address" 22
+    [ "$result" = closed ]
+done
+# The rule of "Open a root shell without SSH" in the README
+nft insert rule inet vps_edge input tcp dport 22 accept
+for address in 198.51.100.1 2001:db8:1::1; do
+    connect "$address" 22
+    [ "$result" = open ]
+done
+nft -f /etc/sysconfig/nftables.conf
+connect 198.51.100.1 22
+[ "$result" = closed ]
 SCRIPT
     check "the internet cannot open a connection to home" <<'SCRIPT'
 reach() {
@@ -990,6 +1014,16 @@ for state in inactive active; do
 done
 SCRIPT
     tunnel_ready "the tunnel runs with the new key"
+    check "a new key does not stop the tunnel before the next start" <<'SCRIPT'
+cd /etc/wireguard
+old=$(wg show wg-home public-key)
+rm wg-home.key
+/usr/libexec/vps-home-key
+[ "$(cat wg-home.pub)" != "$old" ]
+[ "$(wg show wg-home public-key)" = "$old" ]
+systemctl restart wg-quick@wg-home.service
+SCRIPT
+    tunnel_ready "the tunnel runs with a key that was made before the start"
     no_failures "with a new key"
 }
 

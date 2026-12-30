@@ -145,7 +145,6 @@ iifname "lo" accept
 ct state established,related accept
 meta l4proto { icmp, ipv6-icmp } accept
 iifname "wg-home" ip saddr 10.255.255.2 ip daddr 10.255.255.1 tcp dport 22 accept
-iifname != "wg-home" tcp dport 22 accept
 tcp dport 443 accept
 udp dport 51820 accept
 udp dport 51821 accept

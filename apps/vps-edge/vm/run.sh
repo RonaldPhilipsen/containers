@@ -29,6 +29,7 @@
 #   - Podman accepts the local registry without TLS, also as a mirror of the
 #     registry of Towonel
 #   - ACME_DIRECTORY is an address where nothing listens
+#   - the firewall accepts SSH from QEMU, because the test has no tunnel
 # Many scripts below run in a container or a VM, not here.
 # shellcheck disable=SC2016
 set -euo pipefail
@@ -146,6 +147,8 @@ RUN chmod 0644 /usr/share/vps-edge/authorized_keys /etc/ssh/sshd_config.d/05-vm-
     && install -d -m 0750 -g otelcol /etc/vps-edge \
     && echo ACME_DIRECTORY=https://127.0.0.1:14000/dir >/etc/vps-edge/towonel.env \
     && chmod 0600 /etc/vps-edge/towonel.env
+RUN sed -i 's/^\( *\)tcp dport 443 accept$/&\n\1ip saddr { 10.0.2.2, 159.195.20.2 } tcp dport 22 accept/' /etc/nftables/vps-edge.nft \
+    && grep -Fq 'ip saddr { 10.0.2.2, 159.195.20.2 } tcp dport 22 accept' /etc/nftables/vps-edge.nft
 DOCKERFILE
 
     # A second Towonel image, to see that an update also brings a new one
