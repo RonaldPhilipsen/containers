@@ -8,7 +8,7 @@ variable "APP" {
 // with its updates. Raise it by hand for other changes.
 // CI refuses to push a tag that already exists in GHCR.
 variable "VERSION" {
-  default = "1.4.1"
+  default = "1.4.2"
 }
 
 variable "SOURCE" {

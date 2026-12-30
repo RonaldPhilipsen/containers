@@ -35,7 +35,7 @@ ARG SPIFFE_HELPER_COMMIT=e19992abf62ae180707d6af46ffe4e647b977a16
 # renovate: datasource=go depName=github.com/go-jose/go-jose/v4
 ARG GO_JOSE_VERSION=v4.1.9
 # renovate: datasource=go depName=golang.org/x/net
-ARG GO_NET_VERSION=v0.64.0
+ARG GO_NET_VERSION=v0.65.0
 WORKDIR /src
 RUN apk add --no-cache git
 RUN set -eu; \
