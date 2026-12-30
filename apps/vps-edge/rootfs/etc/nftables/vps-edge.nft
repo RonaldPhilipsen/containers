@@ -14,12 +14,15 @@ table inet vps_edge {
         ct state established,related accept
         meta l4proto { icmp, ipv6-icmp } accept
 
-        # SSH. The firewall of netcup allows it only from the home address.
-        tcp dport 22 accept
+        # SSH. The firewall of netcup allows it only from the home address. It
+        # does not see the packets in the tunnel, so refuse SSH from there.
+        iifname != "wg-home" tcp dport 22 accept
         # HTTPS
         tcp dport 443 accept
         # The tunnel of the Towonel agents (QUIC)
         udp dport 51820 accept
+        # The tunnel to the home network (WireGuard)
+        udp dport 51821 accept
 
         # DHCP replies. A reply can come from another address than the
         # request went to, so it is not always an established connection.
@@ -29,5 +32,10 @@ table inet vps_edge {
 
     chain forward {
         type filter hook forward priority filter; policy drop;
+
+        # IPv6 of the home network: devices at home can open connections to the
+        # internet, and only the answers come back.
+        iifname "wg-home" oifname != "wg-home" ip6 saddr 2a03:4000:20:367::/64 accept
+        oifname "wg-home" ct state established,related accept
     }
 }

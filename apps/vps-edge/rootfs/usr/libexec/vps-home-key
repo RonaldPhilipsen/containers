@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# vps-home-key.service runs this before the tunnel to the home network starts.
+# It makes the private key of the tunnel if there is none, and writes the public
+# key. The key stays in /etc/wireguard, because SELinux lets wg-quick read that
+# folder. Nothing here prints the private key.
+set -euo pipefail
+umask 077
+
+key=/etc/wireguard/wg-home.key
+public_file=/etc/wireguard/wg-home.pub
+
+# write <file> <mode> <command...>: write the output of the command to the file.
+# If the command fails or the power fails, the file does not change.
+write() {
+    local file=$1 mode=$2
+    shift 2
+    rm -f "$file.new"
+    "$@" >"$file.new"
+    chmod "$mode" "$file.new"
+    sync "$file.new"
+    mv "$file.new" "$file"
+    sync "$(dirname "$file")"
+}
+
+if [ ! -e "$key" ]; then
+    write "$key" 0600 wg genkey
+    echo "vps-home-key: made a new key"
+fi
+
+# This is an error if the key is damaged. Never replace such a key, because the
+# server at home accepts only the public key that it knows.
+if ! public=$(wg pubkey <"$key"); then
+    echo "vps-home-key: $key is damaged, so the tunnel does not start" >&2
+    exit 1
+fi
+write "$public_file" 0644 echo "$public"

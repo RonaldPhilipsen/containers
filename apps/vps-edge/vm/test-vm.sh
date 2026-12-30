@@ -4,8 +4,8 @@
 #
 #   test-vm.sh [bios|uefi|both] [part...]
 #
-# The parts are: first update offline static time telemetry. Each part starts with a
-# new copy of the disk. KEEP=1 keeps the VM after a failure, and then
+# The parts are: first update offline static tunnel time telemetry. Each part
+# starts with a new copy of the disk. KEEP=1 keeps the VM after a failure, and then
 # "run.sh ssh <bios|uefi>-<part>" opens it.
 # Many scripts below run in a container or a VM, not here, and some variables
 # come from run.sh.
@@ -178,14 +178,14 @@ sleep 150
 systemctl stop vm-test-boot.service
 SCRIPT
     no_failures "without a network"
-    check "SELinux is enforcing, and only 22, 443 and 51820 are open (check 1)" <<'SCRIPT'
+    check "SELinux is enforcing, and only 22, 443, 51820 and 51821 are open (check 1)" <<'SCRIPT'
 [ "$(getenforce)" = Enforcing ]
 [ "$(systemctl is-active towonel.service)" = active ]
 # 68 and 546 are the DHCP client, which the VPS itself does not use.
 open=$(ss -ltnuH | awk '{print $1, $5}' | grep -vE ' (127\.|\[::1\])' | sed 's/ .*:/ /' | sort -u \
     | grep -vxE 'udp (68|546)')
 echo "$open"
-[ "$open" = $'tcp 22\ntcp 443\nudp 51820' ]
+[ "$open" = $'tcp 22\ntcp 443\nudp 51820\nudp 51821' ]
 SCRIPT
     # Make the attempts as strong as possible: both users have a password and
     # a key in their own authorized_keys.
@@ -271,8 +271,10 @@ part_update() {
     boot=$(wait_boot 180)
     wait_healthy 150
     wait_registry
+    local tag message public
+    public=$(vm_ssh "$vm" sudo cat /etc/wireguard/wg-home.pub)
+    [ -n "$public" ] || fail "$vm: the tunnel has no key"
 
-    local tag message
     for tag in unsigned wrongkey; do
         message="signature was required"
         [ "$tag" = unsigned ] || message="signature verification failed"
@@ -411,6 +413,10 @@ SCRIPT
     is_running v6
     ok "a newer image is installed after a rollback"
     no_failures "after all updates"
+    [ "$(vm_ssh "$vm" sudo cat /etc/wireguard/wg-home.pub)" = "$public" ] \
+        && [ "$(vm_ssh "$vm" sudo wg show wg-home public-key)" = "$public" ] \
+        || fail "$vm: an update or the rollback changed the key of the tunnel"
+    ok "the updates and the rollback keep the key of the tunnel"
     check "no boot had to download Towonel" <<'SCRIPT'
 images=$(podman images --quiet)
 [ -z "$images" ] || { podman images; exit 1; }
@@ -667,7 +673,7 @@ part_static() {
     boot=$(wait_boot 180)
     wait_healthy 150
     check "the MAC address of the VPS gives the static network" <<'SCRIPT'
-[ "$(nmcli -g GENERAL.CONNECTION device show "$(ls /sys/class/net | grep -v lo)")" = vps-edge ]
+[ "$(nmcli -g GENERAL.CONNECTION device show "$(ls /sys/class/net | grep -vx -e lo -e wg-home)")" = vps-edge ]
 device=$(nmcli -g GENERAL.DEVICES connection show --active vps-edge)
 ip addr show "$device"; ip route; ip -6 route; resolvectl status "$device"
 nmcli connection show vps-edge | grep -E '^ipv[46]\.(method|dns:)'
@@ -681,7 +687,7 @@ ip -6 route show default | grep "^default via fe80::1 dev $device proto static "
 [ "$(stat -c '%U %a' /etc/NetworkManager/system-connections/vps-edge.nmconnection)" = 'root 600' ]
 open=$(ss -ltnuH | awk '{print $1, $5}' | grep -vE ' (127\.|\[::1\])' | sed 's/ .*:/ /' | sort -u)
 echo "$open"
-[ "$open" = $'tcp 22\ntcp 443\nudp 51820' ]
+[ "$open" = $'tcp 22\ntcp 443\nudp 51820\nudp 51821' ]
 SCRIPT
     # node-exporter sends this name, and the dashboard for nodes shows it
     check "the host name is vps-edge" <<'SCRIPT'
@@ -698,6 +704,242 @@ echo "greenboot after $ready seconds"
 SCRIPT
     vm_ssh "$vm" 'systemd-analyze; systemd-analyze blame --no-pager | grep -E "wait-online|greenboot"'
     no_failures "static network"
+}
+
+# tunnel_ready <description>: the tunnel to the home network runs as the image
+# defines it
+tunnel_ready() {
+    check "$1" <<'SCRIPT'
+cd /etc/wireguard
+block=2a03:4000:20:367::/64
+[ "$(systemctl is-active wg-quick@wg-home.service)" = active ]
+[ "$(stat -c '%n %U %a' . wg-home.conf wg-home.key wg-home.pub)" \
+    = $'. root 700\nwg-home.conf root 600\nwg-home.key root 600\nwg-home.pub root 644' ]
+[ "$(wg show wg-home public-key)" = "$(cat wg-home.pub)" ]
+[ "$(wg show wg-home listen-port)" = 51821 ]
+[ "$(wg show wg-home allowed-ips)" = "GZK4c06s13XC72aCvfABz/VK/W66lKEJXzERDLZpbXc="$'\t'"$block" ]
+[ "$(cat /sys/class/net/wg-home/mtu)" = 1420 ]
+nmcli device
+[ "$(nmcli -g GENERAL.STATE device show wg-home)" = '10 (unmanaged)' ]
+ip -6 route show "$block"
+[ "$(ip -6 route show "$block" | awk '{print $1, $2, $3}')" = "$block dev wg-home"$'\n'"unreachable $block dev" ]
+ip -6 route show "$block" | grep '^2a03:.* metric 100 '
+ip -6 route show "$block" | grep '^unreachable .* metric 4096 '
+# The server forwards IPv6 only, and keeps its way to the internet
+[ "$(sysctl -n net.ipv6.conf.all.forwarding)" = 1 ]
+if sysctl -a 2>/dev/null | grep -E '^net\.ipv4\.(ip_forward|conf\..*\.forwarding) = 1'; then exit 1; fi
+ip -6 route get 2620:fe::fe | grep ' via fe80::1 .* src 2a0a:4cc0:c1:3c1d:4867:6aff:fe8b:e7ba '
+if journalctl --no-pager -o cat | grep -Ff wg-home.key >/dev/null; then echo "the journal has the private key"; exit 1; fi
+SCRIPT
+}
+
+# The IPv6 of the home network. The VM has two network namespaces: "home" is the
+# server at home with the other end of the tunnel, and "internet" is a server on
+# the internet. The addresses 192.0.2.x and 2001:db8:: are only for examples.
+part_tunnel() {
+    VM_NET=static start "$vm" "$firmware"
+    boot=$(wait_boot 180)
+    wait_healthy 150
+    tunnel_ready "the tunnel runs, and only IPv6 forwarding is on"
+    no_failures "with the tunnel"
+    local public
+    public=$(vm_ssh "$vm" sudo cat /etc/wireguard/wg-home.pub)
+
+    check "the other end of the tunnel connects" <<'SCRIPT'
+mkdir -p /run/vm-test/www
+cd /run/vm-test
+umask 077
+wg genkey >home.key
+ip netns add home
+ip link add vt-home type veth peer name eth0 netns home
+ip addr add 192.0.2.1/24 dev vt-home
+ip link set vt-home up
+ip -n home addr add 192.0.2.2/24 dev eth0
+ip -n home link set lo up
+ip -n home link set eth0 up
+ip netns add internet
+ip link add vt-internet type veth peer name eth0 netns internet
+ip addr add 2001:db8:1::1/64 dev vt-internet nodad
+ip link set vt-internet up
+ip -n internet addr add 2001:db8:1::2/64 dev eth0 nodad
+ip -n internet link set lo up
+ip -n internet link set eth0 up
+ip -n internet -6 route add default via 2001:db8:1::1
+wg set wg-home peer "$(wg show wg-home peers)" remove
+wg set wg-home peer "$(wg pubkey <home.key)" allowed-ips 2a03:4000:20:367::/64
+ip -n home link add wg-vps mtu 1420 type wireguard
+ip netns exec home wg set wg-vps private-key home.key peer "$(cat /etc/wireguard/wg-home.pub)" \
+    endpoint 192.0.2.1:51821 allowed-ips ::/0 persistent-keepalive 25
+ip -n home addr add 2a03:4000:20:367::1/64 dev wg-vps nodad
+# An address that does not belong to the home network
+ip -n home addr add 2001:db8:bad::1/64 dev wg-vps nodad
+ip -n home link set wg-vps up
+# advmss: ask for TCP packets of 1500 bytes, which are too large for the tunnel
+ip -n home -6 route add default dev wg-vps src 2a03:4000:20:367::1 advmss 1440
+head -c 10000000 /dev/urandom >www/file
+for name in home internet; do
+    systemd-run -q --unit="vm-test-$name" -p "NetworkNamespacePath=/run/netns/$name" \
+        python3 -m http.server --bind :: --directory /run/vm-test/www 8080
+done
+for name in home internet; do
+    ip netns exec "$name" curl -gsS --retry 10 --retry-connrefused -o /dev/null 'http://[::1]:8080/'
+done
+for ((i = 0; i < 20; i++)); do
+    [ "$(wg show wg-home latest-handshakes | cut -f 2)" = 0 ] || exit 0
+    sleep 1
+done
+wg show wg-home
+exit 1
+SCRIPT
+    check "home reaches the internet with a ping and with TCP" <<'SCRIPT'
+ip netns exec home ping -c 3 -W 2 2001:db8:1::2
+ip netns exec home curl -gsS -m 10 'http://[2001:db8:1::2]:8080/' | grep -F file
+SCRIPT
+    # Each of the next three checks also opens the firewall for a moment, to see
+    # that the firewall is what stops the packets.
+    check "home reaches HTTPS on the server through the tunnel, but not SSH" <<'SCRIPT'
+connect() {
+    timeout 4 ip netns exec home bash -c \
+        "exec 3<>/dev/tcp/2a0a:4cc0:c1:3c1d:4867:6aff:fe8b:e7ba/$1" && result=open || result=closed
+    echo "port $1: $result"
+}
+connect 443
+[ "$result" = open ]
+connect 22
+[ "$result" = closed ]
+nft insert rule inet vps_edge input iifname wg-home tcp dport 22 accept
+connect 22
+nft -f /etc/sysconfig/nftables.conf
+[ "$result" = open ]
+connect 22
+[ "$result" = closed ]
+SCRIPT
+    check "the internet cannot open a connection to home" <<'SCRIPT'
+reach() {
+    ip netns exec internet ping -c 2 -W 2 2a03:4000:20:367::1 && result=ping || result=
+    ip netns exec internet curl -gsS -m 4 -o /dev/null 'http://[2a03:4000:20:367::1]:8080/' && result+=tcp || true
+}
+reach
+[ -z "$result" ]
+nft insert rule inet vps_edge forward oifname wg-home accept
+reach
+nft -f /etc/sysconfig/nftables.conf
+[ "$result" = pingtcp ]
+reach
+[ -z "$result" ]
+SCRIPT
+    check "a source address that is not in the block goes nowhere" <<'SCRIPT'
+ip netns exec internet nft -f - <<'RULES'
+table inet vm_test {
+    counter wrong_source { }
+    chain input {
+        type filter hook input priority filter; policy accept;
+        ip6 saddr 2001:db8:bad::/64 counter name wrong_source
+    }
+}
+RULES
+# send: print how many of three packets arrive
+send() {
+    ip netns exec internet nft reset counter inet vm_test wrong_source >/dev/null
+    ip netns exec home ping -c 3 -i 0.3 -W 1 -I 2001:db8:bad::1 2001:db8:1::2 >/dev/null || true
+    ip netns exec internet nft list counter inet vm_test wrong_source | sed -n 's/.*packets \([0-9]*\) .*/\1/p'
+}
+[ "$(send)" = 0 ]
+# WireGuard drops them already. The firewall does it too.
+wg set wg-home peer "$(wg show wg-home peers)" allowed-ips 2a03:4000:20:367::/64,2001:db8:bad::/64
+[ "$(send)" = 0 ]
+nft insert rule inet vps_edge forward iifname wg-home accept
+[ "$(send)" = 3 ]
+nft -f /etc/sysconfig/nftables.conf
+[ "$(send)" = 0 ]
+wg set wg-home peer "$(wg show wg-home peers)" allowed-ips 2a03:4000:20:367::/64
+SCRIPT
+    check "the server answers a packet of 1500 bytes with \"packet too big\", and a large file arrives" <<'SCRIPT'
+# known_mtu: the MTU for the way to home that this answer gave to the internet
+known_mtu() { ip -n internet -6 route get 2a03:4000:20:367::1 | sed -n 's/.* mtu \([0-9]*\).*/\1/p'; }
+[ -z "$(known_mtu)" ]
+# 1452 + 48 = 1500. Home sends it in two parts. The answer is one packet, so
+# the first one gets lost.
+ip netns exec home ping -c 4 -W 2 -M dont -s 1452 2001:db8:1::2 || true
+[ "$(known_mtu)" = 1420 ]
+ip netns exec home ping -c 2 -W 2 -M dont -s 1452 2001:db8:1::2
+# The same again for TCP
+ip -n internet -6 route flush cache
+[ -z "$(known_mtu)" ]
+ip netns exec home curl -gsS -m 60 -o /run/vm-test/received 'http://[2001:db8:1::2]:8080/file'
+cmp /run/vm-test/www/file /run/vm-test/received
+[ "$(known_mtu)" = 1420 ]
+SCRIPT
+    check "without the tunnel, the server refuses packets for home" <<'SCRIPT'
+systemctl stop wg-quick@wg-home.service
+if [ -e /sys/class/net/wg-home ]; then exit 1; fi
+route=$(ip -6 route get 2a03:4000:20:367::1 2>&1) || true
+echo "$route"
+grep -E 'unreachable|No route to host' <<<"$route"
+answer=$(ip netns exec internet ping -c 1 -W 2 2a03:4000:20:367::1) || true
+echo "$answer"
+grep -F 'From 2001:db8:1::1 icmp_seq=1 Destination unreachable' <<<"$answer"
+systemctl start wg-quick@wg-home.service
+SCRIPT
+    check "the tunnel stops together with the firewall" <<'SCRIPT'
+systemctl stop nftables.service
+[ -z "$(nft list ruleset)" ]
+[ "$(systemctl is-active wg-quick@wg-home.service)" = inactive ]
+if [ -e /sys/class/net/wg-home ]; then exit 1; fi
+route=$(ip -6 route get 2a03:4000:20:367::1 2>&1) || true
+echo "$route"
+grep -E 'unreachable|No route to host' <<<"$route"
+systemctl start nftables.service wg-quick@wg-home.service
+nft list chain inet vps_edge forward | grep -F 'oifname "wg-home" ct state established,related accept'
+SCRIPT
+    tunnel_ready "the tunnel runs again with the firewall"
+
+    vm_ssh "$vm" sudo systemctl reboot || true
+    boot=$(wait_boot 180 "$boot")
+    wait_healthy 150
+    tunnel_ready "the tunnel runs after a restart"
+    [ "$(vm_ssh "$vm" sudo cat /etc/wireguard/wg-home.pub)" = "$public" ] \
+        || fail "$vm: the restart changed the key of the tunnel"
+    ok "a restart keeps the key of the tunnel"
+    no_failures "with the tunnel, after a restart"
+
+    note "restart with a damaged key"
+    root <<'SCRIPT'
+echo vm-test-damaged-key >/etc/wireguard/wg-home.key
+SCRIPT
+    vm_ssh "$vm" sudo systemctl reboot || true
+    boot=$(wait_boot 180 "$boot")
+    wait_healthy 150
+    check "a damaged key stops only the tunnel" <<'SCRIPT'
+[ "$(cat /etc/wireguard/wg-home.key)" = vm-test-damaged-key ]
+journalctl -b --no-pager -o cat -u vps-home-key.service
+journalctl -b --no-pager -o cat -u vps-home-key.service | grep -Fx 'vps-home-key: /etc/wireguard/wg-home.key is damaged, so the tunnel does not start'
+if journalctl -b --no-pager -o cat -t vps-home-key -t wg-quick -t systemd | grep -F vm-test-damaged-key; then exit 1; fi
+[ "$(systemctl list-units --failed --plain --no-legend | cut -d' ' -f1)" = vps-home-key.service ]
+[ "$(systemctl is-active wg-quick@wg-home.service)" = inactive ]
+if [ -e /sys/class/net/wg-home ]; then exit 1; fi
+ip -6 route show 2a03:4000:20:367::/64 | grep '^unreachable '
+for unit in multi-user.target towonel.service sshd.service nftables.service; do
+    [ "$(systemctl is-active "$unit")" = active ]
+done
+[ "$(grub2-editenv list)" = boot_success=1 ]
+open=$(ss -ltnuH | awk '{print $1, $5}' | grep -vE ' (127\.|\[::1\])' | sed 's/ .*:/ /' | sort -u)
+echo "$open"
+[ "$open" = $'tcp 22\ntcp 443\nudp 51820' ]
+SCRIPT
+    check "the server makes a new key after somebody removes the old one" <<'SCRIPT'
+cd /etc/wireguard
+# The first time the tunnel is down, and the second time it runs
+for state in inactive active; do
+    [ "$(systemctl is-active wg-quick@wg-home.service)" = "$state" ]
+    old=$(cat wg-home.pub)
+    rm wg-home.key
+    systemctl restart wg-quick@wg-home.service
+    [ "$(cat wg-home.pub)" != "$old" ]
+done
+SCRIPT
+    tunnel_ready "the tunnel runs with the new key"
+    no_failures "with a new key"
 }
 
 part_time() {
@@ -750,7 +992,7 @@ fi
 mode=both
 case "${1:-}" in bios | uefi | both) mode=$1; shift ;; esac
 parts=("$@")
-[ "$#" -gt 0 ] || parts=(first update offline static time telemetry)
+[ "$#" -gt 0 ] || parts=(first update offline static tunnel time telemetry)
 [ "$mode" != both ] || mode="bios uefi"
 jobs=()
 for firmware in $mode; do

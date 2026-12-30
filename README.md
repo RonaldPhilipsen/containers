@@ -132,9 +132,14 @@ needs the private key of `admin`, so set `IdentityFile` for that address in
    stopped at the signature test, start a new run of the `Release` workflow on
    `main` with `app: vps-edge` and `release: true`.
 2. In the netcup panel, set the firewall. The policy `public` accepts TCP 443,
-   UDP 51820, ICMP, ICMPv6, and UDP replies from the ports 53 and 123. netcup
-   drops all other incoming traffic. The policy `ssh-home` accepts TCP 22 from
-   your current home address. Assign it only while you need SSH.
+   UDP 51820, UDP 51821 over IPv4, ICMP, ICMPv6, and UDP replies from the ports 53
+   and 123. netcup drops all other incoming traffic. The policy `ssh-home` accepts
+   TCP 22 from your current home address. Assign it only while you need SSH.
+
+   For IPv6 at home, the policy `public` also accepts all incoming UDP with the
+   destination `2a03:4000:20:367::/64`. netcup does not keep state for UDP, so the
+   answers to devices at home, for example QUIC, need this rule. The firewall of the
+   server drops new connections.
 3. Make the disk image. This checks the signature:
 
    ```fish
@@ -208,7 +213,50 @@ needs the private key of `admin`, so set `IdentityFile` for that address in
    This also writes the token for the telemetry.
 4. The hub database is new, so the old invite does not work. Make a new one
    (step 9 above) and give it to the agent at home.
-5. Remove the policy `ssh-home`.
+5. The tunnel for IPv6 has a new key. Give its public key to the server at home,
+   see [IPv6 for the home network](#ipv6-for-the-home-network).
+6. Remove the policy `ssh-home`.
+
+### IPv6 for the home network
+
+netcup routes the block `2a03:4000:20:367::/64` to the server. A WireGuard tunnel
+carries it to a server at home, which opens the tunnel to UDP port 51821. UDP port
+51820 is the tunnel of Towonel. The firewall lets devices at home open connections
+to the internet. It drops new connections from the internet to them, and SSH from
+the tunnel to the server. The tunnel runs only while the firewall runs. If you
+stop `nftables.service`, start it again and then start `wg-quick@wg-home.service`.
+While the tunnel is down, the server refuses packets for the block. A problem with the tunnel
+is not a reason to go back to an older image.
+
+The server makes its own private key at the first start. The key never leaves the
+server, and `keys.sh` does not save it. An update keeps it. But if the server goes
+back to an image without the tunnel, the next image with the tunnel makes a new
+key. So read the public key only after greenboot accepted the boot. The first
+command below must print `active`.
+
+The [configuration](apps/vps-edge/rootfs/etc/wireguard/wg-home.conf) holds the
+public key of the server at home. Show the public key of this server, or the state
+of the tunnel:
+
+```fish
+ssh admin@$server systemctl is-active greenboot-healthcheck.service
+ssh admin@$server sudo cat /etc/wireguard/wg-home.pub
+ssh admin@$server sudo wg show wg-home
+```
+
+To replace the key of this server, or a damaged one, remove it and start the tunnel
+again. Then write the new public key into the configuration of the server at home.
+Until then, the tunnel does not work:
+
+```fish
+ssh admin@$server sudo rm /etc/wireguard/wg-home.key
+ssh admin@$server sudo systemctl restart wg-quick@wg-home.service
+ssh admin@$server sudo cat /etc/wireguard/wg-home.pub
+```
+
+To replace the key of the server at home, change `PublicKey` in the configuration
+and in `apps/vps-edge/test.sh` and `apps/vps-edge/vm/test-vm.sh`. Then release a new
+image.
 
 ### Allow an image again
 

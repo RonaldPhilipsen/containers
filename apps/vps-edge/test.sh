@@ -85,7 +85,7 @@ SCRIPT
 
 check "needed packages are present" <<'SCRIPT'
 rpm -q greenboot node-exporter podman nftables openssh-server chrony \
-    bootc NetworkManager kernel
+    bootc NetworkManager kernel wireguard-tools
 SCRIPT
 
 # sshd needs host keys to print its configuration. The first boot makes the
@@ -141,20 +141,94 @@ diff - <(nft list chain inet vps_edge input | sed 's/^[[:space:]]*//' | grep 'ac
 iifname "lo" accept
 ct state established,related accept
 meta l4proto { icmp, ipv6-icmp } accept
-tcp dport 22 accept
+iifname != "wg-home" tcp dport 22 accept
 tcp dport 443 accept
 udp dport 51820 accept
+udp dport 51821 accept
 meta nfproto ipv4 udp sport 67 udp dport 68 accept
 ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept
+RULES
+diff - <(nft list chain inet vps_edge forward | sed 's/^[[:space:]]*//' | grep 'accept$') <<'RULES'
+iifname "wg-home" oifname != "wg-home" ip6 saddr 2a03:4000:20:367::/64 accept
+oifname "wg-home" ct state established,related accept
 RULES
 SCRIPT
 
 # One call for each unit: with more units, systemctl succeeds if only one of
 # them is enabled.
 check "units are enabled" <<'SCRIPT'
-for unit in nftables sshd chronyd greenboot-healthcheck prometheus-node-exporter otelcol; do
+for unit in nftables sshd chronyd greenboot-healthcheck prometheus-node-exporter otelcol \
+    vps-home-key wg-quick@wg-home; do
     systemctl is-enabled "$unit" || { echo "$unit is not enabled"; exit 1; }
 done
+SCRIPT
+
+check "the image has no private key of the tunnel" <<'SCRIPT'
+if compgen -G '/etc/wireguard/*.key'; then exit 1; fi
+if grep -ri 'PrivateKey' /etc/wireguard; then exit 1; fi
+SCRIPT
+
+check "IPv6 forwarding is on, and IPv4 forwarding is not set" <<'SCRIPT'
+config=$(systemd-analyze cat-config sysctl.d)
+grep -Fx 'net.ipv6.conf.all.forwarding = 1' <<<"$config"
+if grep -E '^net\.ipv4\.(ip_forward|conf\.all\.forwarding) *= *1' <<<"$config"; then exit 1; fi
+SCRIPT
+
+# "wg-quick strip" reads the file as "wg-quick up" does. It prints only the
+# lines for WireGuard itself.
+check "the tunnel accepts only the server at home, and its files are private" <<'SCRIPT'
+[ "$(stat -c '%U %a' /etc/wireguard)" = 'root 700' ]
+[ "$(stat -c '%U %a' /etc/wireguard/wg-home.conf)" = 'root 600' ]
+diff - <(wg-quick strip wg-home | grep -vE '^(#|$)') <<'CONF'
+[Interface]
+ListenPort = 51821
+[Peer]
+PublicKey = GZK4c06s13XC72aCvfABz/VK/W66lKEJXzERDLZpbXc=
+AllowedIPs = 2a03:4000:20:367::/64
+CONF
+# Without these two lines, wg-quick selects an MTU and routes by itself.
+grep -Fx 'MTU = 1420' /etc/wireguard/wg-home.conf
+grep -Fx 'Table = off' /etc/wireguard/wg-home.conf
+# The tunnel does not start without a good key. The boot check ignores it.
+[ -L /etc/systemd/system/wg-quick@wg-home.service.requires/vps-home-key.service ]
+if grep -rE 'wg-|vps-home' /usr/lib/greenboot; then exit 1; fi
+# The tunnel never runs without the firewall.
+unit=$(systemctl cat wg-quick@wg-home.service)
+grep -Fx 'Requires=nftables.service' <<<"$unit"
+grep -Fx 'After=nftables.service' <<<"$unit"
+SCRIPT
+
+check "the server makes the key of the tunnel one time, and never replaces it" <<'SCRIPT'
+cd /etc/wireguard
+make() { /usr/libexec/vps-home-key >>/tmp/output 2>&1; }
+# An interrupted first start leaves a part of a key
+echo part >wg-home.key.new
+make
+[ "$(stat -c '%U %a' wg-home.key)" = 'root 600' ]
+[ "$(stat -c '%U %a' wg-home.pub)" = 'root 644' ]
+[ "$(wg pubkey <wg-home.key)" = "$(cat wg-home.pub)" ]
+[ "$(ls)" = $'wg-home.conf\nwg-home.key\nwg-home.pub' ]
+sum=$(sha256sum wg-home.key)
+# The next start keeps the key, and writes the public key again
+public=$(cat wg-home.pub)
+rm wg-home.pub
+make
+[ "$(sha256sum wg-home.key)" = "$sum" ]
+[ "$(cat wg-home.pub)" = "$public" ]
+# A damaged key is an error, also if it is empty
+if grep -Fqf wg-home.key /tmp/output; then rm /tmp/output; echo "the key is in the output"; exit 1; fi
+for damaged in '' "$(head -c 20 wg-home.key)" "$(cat wg-home.key)x"; do
+    printf '%s' "$damaged" >wg-home.key
+    if make; then echo "the program accepts a damaged key"; exit 1; fi
+    [ "$(cat wg-home.key)" = "$damaged" ]
+    [ "$(cat wg-home.pub)" = "$public" ]
+    if [ -n "$damaged" ] && grep -Fq -e "$damaged" /tmp/output; then
+        rm /tmp/output
+        echo "the damaged key is in the output"
+        exit 1
+    fi
+done
+[ -s /tmp/output ]
 SCRIPT
 
 # Docker puts an empty /etc/hostname into each new container, also before it

@@ -1,0 +1,12 @@
+[Unit]
+Description=Make the key of the tunnel to the home network
+Before=wg-quick@wg-home.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/vps-home-key
+
+# Each start of the tunnel first starts this unit. If this unit fails, the
+# tunnel does not start. Nothing else needs the tunnel, also not the boot check.
+[Install]
+RequiredBy=wg-quick@wg-home.service
