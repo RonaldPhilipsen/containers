@@ -135,8 +135,7 @@ rootless Podman and KVM.
    `main` with `app: vps-edge` and `release: true`.
 2. In the netcup panel, set the firewall. The policy `public` accepts TCP 443,
    UDP 51820, UDP 51821 over IPv4, ICMP, ICMPv6, and UDP replies from the ports 53
-   and 123. netcup drops all other incoming traffic. The policy `ssh-home` accepts
-   TCP 22 from your current home address. Assign it only while you need SSH.
+   and 123. netcup drops all other incoming traffic.
 
    For IPv6 at home, the policy `public` also accepts all incoming UDP with the
    destination `2a03:4000:20:367::/64`. netcup does not keep state for UDP, so the
@@ -151,11 +150,18 @@ rootless Podman and KVM.
 4. In the netcup panel, upload the file and write it to the disk of the server.
    **This erases the disk.** Then start the server. The first start makes new
    keys and a new, empty hub database (`hub.db`).
-5. Log in and look at the state. The new system has a new host key, so first
-   remove an old key of this address. The last command must print `active`:
+5. Connect the tunnel, because SSH works only through it. The new system has a new
+   key for the tunnel. [Open a root shell](#open-a-root-shell-without-ssh), and read
+   the public key with `cat /etc/wireguard/wg-home.pub`. Write it into the
+   configuration of the server at home. If you do not want to copy it from the screen,
+   first open SSH from outside, as described there.
+
+   Then log in and look at the state. The new system also has a new host key, so
+   first remove the old key of the public address. The last command must print
+   `active`:
 
    ```fish
-   ssh-keygen -R $server
+   ssh-keygen -R <public address of the server>
    ssh admin@$server sudo bootc status
    ssh admin@$server systemctl is-active greenboot-healthcheck.service
    ```
@@ -193,8 +199,6 @@ rootless Podman and KVM.
    ssh admin@$server 'sudo podman exec towonel sh -c "TOWONEL_OPERATOR_KEY=\$(cat /data/operator.key) towonel invite create --hub-url http://127.0.0.1:8443 --name home --hostnames \"*.<domain>\""'
    ```
 
-10. Remove the policy `ssh-home` from the server in the netcup panel.
-
 ### Recover the server
 
 1. First try the older system. Open the screen of the server in the netcup panel
@@ -204,20 +208,16 @@ rootless Podman and KVM.
    system, log in and run `sudo bootc rollback`.
 2. If that does not help, install the server again: steps 2 to 4 above. The
    firewall and the DNS records stay as they are, if the address is the same.
-3. Restore the keys directly after that. Do it from the home network: the host key
-   of the server is new, so SSH cannot show that you talk to your own server.
+3. Connect the tunnel (step 5 above), and restore the keys directly after that. The
+   tunnel shows that you talk to your own server, although its host key is new.
 
    ```fish
-   ssh-keygen -R $server
    apps/vps-edge/scripts/keys.sh push $server --force
    ```
 
    This also writes the token for the telemetry.
 4. The hub database is new, so the old invite does not work. Make a new one
    (step 9 above) and give it to the agent at home.
-5. The tunnel for IPv6 has a new key. Give its public key to the server at home,
-   see [IPv6 for the home network](#ipv6-for-the-home-network).
-6. Remove the policy `ssh-home`.
 
 ### IPv6 for the home network
 
@@ -225,8 +225,9 @@ netcup routes the block `2a03:4000:20:367::/64` to the server. A WireGuard tunne
 carries it to a server at home, which opens the tunnel to UDP port 51821. UDP port
 51820 is the tunnel of Towonel. The firewall lets devices at home open connections
 to the internet. It drops new connections from the internet to them, and SSH from
-them to the server. The tunnel runs only while the firewall runs. If you
-stop `nftables.service`, start it again and then start `wg-quick@wg-home.service`.
+them to the server. The tunnel runs only while the firewall runs. Do
+not stop `nftables.service` or the tunnel over SSH, because this closes your
+connection. A restart of the server starts both again.
 While the tunnel is down, the server refuses packets for the block. A problem with the tunnel
 is not a reason to go back to an older image.
 
@@ -246,15 +247,25 @@ ssh admin@$server sudo cat /etc/wireguard/wg-home.pub
 ssh admin@$server sudo wg show wg-home
 ```
 
-To replace the key of this server, or a damaged one, remove it and start the tunnel
-again. Then write the new public key into the configuration of the server at home.
-Until then, the tunnel does not work:
+To replace the key of this server, make a new one and read its public key. The
+tunnel keeps the old key until it starts again:
 
 ```fish
 ssh admin@$server sudo rm /etc/wireguard/wg-home.key
-ssh admin@$server sudo systemctl restart wg-quick@wg-home.service
+ssh admin@$server sudo /usr/libexec/vps-home-key
 ssh admin@$server sudo cat /etc/wireguard/wg-home.pub
 ```
+
+Then restart the tunnel. This closes your SSH connection. Write the new public key
+into the configuration of the server at home. Until then, neither IPv6 nor SSH works:
+
+```fish
+ssh admin@$server sudo systemctl restart --no-block wg-quick@wg-home.service
+```
+
+If the key is damaged, the tunnel does not start. Then
+[open a root shell](#open-a-root-shell-without-ssh), remove the key and run
+`systemctl restart wg-quick@wg-home.service`.
 
 To replace the key of the server at home, change `PublicKey` in the configuration
 and in `apps/vps-edge/test.sh` and `apps/vps-edge/vm/test-vm.sh`. Then release a new
@@ -316,7 +327,8 @@ the public services for about a minute.
    ```
 
    Then assign a policy in the netcup panel that accepts TCP 22 from your current
-   address, and log in to the public address.
+   address. Log in with
+   `ssh -o IdentitiesOnly=yes -i ~/.ssh/<private key of admin> admin@<public address>`.
 6. When you are ready, remove that policy and restart the server. The restart closes
    the root shell and the rule. Until then, everyone with access to the panel has a
    root shell.

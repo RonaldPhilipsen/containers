@@ -14,13 +14,11 @@ table inet vps_edge {
         ct state established,related accept
         meta l4proto { icmp, ipv6-icmp } accept
 
-        # SSH from the server at home, through the tunnel. WireGuard drops other
-        # IPv4 sources. The devices at home also use the tunnel, but only with
-        # IPv6, so they never match.
+        # SSH only from the server at home, through the tunnel. WireGuard drops
+        # other IPv4 sources. The devices at home also use the tunnel, but only
+        # with IPv6, so they never match. If the tunnel is down, see "Open a root
+        # shell without SSH" in the README.
         iifname "wg-home" ip saddr 10.255.255.2 ip daddr 10.255.255.1 tcp dport 22 accept
-        # SSH from outside. The firewall of netcup allows it only from the home
-        # address. It does not see the packets in the tunnel.
-        iifname != "wg-home" tcp dport 22 accept
         # HTTPS
         tcp dport 443 accept
         # The tunnel of the Towonel agents (QUIC)
