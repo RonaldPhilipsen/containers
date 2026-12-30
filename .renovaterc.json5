@@ -65,6 +65,25 @@
     },
     {
       description: [
+        'db-bridge: raise VERSION with each update, because CI does not push a version that is already in GHCR',
+      ],
+      matchFileNames: [
+        'apps/db-bridge/**',
+      ],
+      bumpVersions: [
+        {
+          filePatterns: [
+            'apps/db-bridge/docker-bake.hcl',
+          ],
+          matchStrings: [
+            'variable "VERSION" \\{\\s+default = "(?<version>[^"]+)"',
+          ],
+          bumpType: 'patch',
+        },
+      ],
+    },
+    {
+      description: [
         'Grayjay Desktop: write the checksum of the new release into docker-bake.hcl',
       ],
       matchDatasources: [

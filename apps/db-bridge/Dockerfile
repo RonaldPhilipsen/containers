@@ -23,27 +23,42 @@ WORKDIR /src
 COPY bridge/ ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/db-bridge .
 
-FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS spiffe-helper
+# spiffe-helper is built from the upstream source, not taken from the release
+# binary: the newest release still has a go-jose and a golang.org/x/net with
+# known vulnerabilities. Use the release binary again when a release has go-jose
+# 4.1.6 and golang.org/x/net 0.64.0, or later.
+FROM docker.io/library/golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS spiffe-helper
 # renovate: datasource=github-releases depName=spiffe/spiffe-helper
 ARG SPIFFE_HELPER_VERSION=v0.12.4
-# sha256 of spiffe-helper_${SPIFFE_HELPER_VERSION}_Linux-x86_64.tar.gz.
-# Update together with SPIFFE_HELPER_VERSION.
-ARG SPIFFE_HELPER_SHA256=51cf32dc28e604fbf88fe6d3b5719009d867d33f94a1bca68d3d7937afb0b4fe
-RUN \
-    apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 \
-        -o /tmp/spiffe-helper.tar.gz \
-        "https://github.com/spiffe/spiffe-helper/releases/download/${SPIFFE_HELPER_VERSION}/spiffe-helper_${SPIFFE_HELPER_VERSION}_Linux-x86_64.tar.gz" \
-    && echo "${SPIFFE_HELPER_SHA256}  /tmp/spiffe-helper.tar.gz" | sha256sum -c - \
-    && tar -xzf /tmp/spiffe-helper.tar.gz -C /usr/local/bin spiffe-helper \
-    && chmod 0755 /usr/local/bin/spiffe-helper
+# The commit of the tag SPIFFE_HELPER_VERSION. Update both together.
+ARG SPIFFE_HELPER_COMMIT=e19992abf62ae180707d6af46ffe4e647b977a16
+# renovate: datasource=go depName=github.com/go-jose/go-jose/v4
+ARG GO_JOSE_VERSION=v4.1.9
+# renovate: datasource=go depName=golang.org/x/net
+ARG GO_NET_VERSION=v0.64.0
+WORKDIR /src
+RUN apk add --no-cache git
+RUN set -eu; \
+    git init -q .; \
+    git fetch -q --depth 1 https://github.com/spiffe/spiffe-helper.git "refs/tags/${SPIFFE_HELPER_VERSION}"; \
+    COMMIT=$(git rev-parse 'FETCH_HEAD^{commit}'); \
+    if [ "$COMMIT" != "$SPIFFE_HELPER_COMMIT" ]; then \
+        echo "${SPIFFE_HELPER_VERSION} is commit ${COMMIT}, but SPIFFE_HELPER_COMMIT is ${SPIFFE_HELPER_COMMIT}." >&2; \
+        exit 1; \
+    fi; \
+    git checkout -q --detach "$SPIFFE_HELPER_COMMIT"
+# The version flags are those of the upstream Makefile
+RUN set -eu; \
+    go get "github.com/go-jose/go-jose/v4@${GO_JOSE_VERSION}" "golang.org/x/net@${GO_NET_VERSION}"; \
+    CGO_ENABLED=0 go build -trimpath \
+        -ldflags="-s -w -X github.com/spiffe/spiffe-helper/pkg/version.gittag=${SPIFFE_HELPER_VERSION#v} -X github.com/spiffe/spiffe-helper/pkg/version.githash=${SPIFFE_HELPER_COMMIT}" \
+        -o /out/spiffe-helper ./cmd/spiffe-helper
 
 # Final image: no shell, no libc, no package manager. Both binaries are
 # static Go builds, and db-bridge is PID 1 (it supervises spiffe-helper).
 FROM scratch
 
-COPY --from=spiffe-helper /usr/local/bin/spiffe-helper /usr/local/bin/spiffe-helper
+COPY --from=spiffe-helper /out/spiffe-helper /usr/local/bin/spiffe-helper
 COPY --from=build /out/db-bridge /usr/local/bin/db-bridge
 COPY helper.conf /etc/spiffe-helper/helper.conf
 

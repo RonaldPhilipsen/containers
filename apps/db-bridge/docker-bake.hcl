@@ -4,10 +4,11 @@ variable "APP" {
   default = "db-bridge"
 }
 
-// First-party app: VERSION is the image version, bumped by hand.
+// First-party app: VERSION is the image version. Renovate raises the patch number
+// with its updates. Raise it by hand for other changes.
 // CI refuses to push a tag that already exists in GHCR.
 variable "VERSION" {
-  default = "1.4.0"
+  default = "1.4.1"
 }
 
 variable "SOURCE" {
@@ -37,7 +38,6 @@ target "image-local" {
 
 target "image-all" {
   inherits = ["image"]
-  // spiffe-helper is fetched as the Linux-x86_64 release asset.
   platforms = [
     "linux/amd64"
   ]

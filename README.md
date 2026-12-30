@@ -314,9 +314,14 @@ If the key changes first, the server refuses all new images. Then install it aga
 `# renovate:` comments above `ARG` lines in Dockerfiles and above variables in
 `docker-bake.hcl`.
 
-When Renovate bumps a download version (for example `SPIFFE_HELPER_VERSION`),
-also update its `*_SHA256` ARG and the app `VERSION` in the same pull request.
-If the checksum is stale, the build fails at `sha256sum -c`.
+When Renovate bumps a download version, also update its `*_SHA256` ARG and the
+app `VERSION` in the same pull request. If the checksum is stale, the build fails
+at `sha256sum -c`.
+
+For db-bridge, Renovate raises the patch number of `VERSION` itself, so that each
+merged update is a release. When it bumps `SPIFFE_HELPER_VERSION`, also update
+`SPIFFE_HELPER_COMMIT` in the same pull request. The build fails until the two
+agree.
 
 For runner-k8s-plugin, Renovate changes only `UPSTREAM_VERSION`, and it never
 merges that pull request by itself. The build fails until `UPSTREAM_COMMIT` is the
