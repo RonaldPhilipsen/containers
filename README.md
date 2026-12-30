@@ -225,7 +225,7 @@ netcup routes the block `2a03:4000:20:367::/64` to the server. A WireGuard tunne
 carries it to a server at home, which opens the tunnel to UDP port 51821. UDP port
 51820 is the tunnel of Towonel. The firewall lets devices at home open connections
 to the internet. It drops new connections from the internet to them, and SSH from
-the tunnel to the server. The tunnel runs only while the firewall runs. If you
+them to the server. The tunnel runs only while the firewall runs. If you
 stop `nftables.service`, start it again and then start `wg-quick@wg-home.service`.
 While the tunnel is down, the server refuses packets for the block. A problem with the tunnel
 is not a reason to go back to an older image.
@@ -259,6 +259,76 @@ ssh admin@$server sudo cat /etc/wireguard/wg-home.pub
 To replace the key of the server at home, change `PublicKey` in the configuration
 and in `apps/vps-edge/test.sh` and `apps/vps-edge/vm/test-vm.sh`. Then release a new
 image.
+
+### SSH through the tunnel
+
+The two ends of the tunnel also have IPv4 addresses of their own: 10.255.255.1 is
+this server, and 10.255.255.2 is the server at home. The firewall accepts SSH from
+the tunnel only between these two addresses. A device at home sends only IPv6
+through the tunnel, so it cannot reach SSH.
+
+Your workstation goes through the server at home. It needs no route to the tunnel.
+Put this in `~/.ssh/config`, and use `set server vps-edge` for the commands on this
+page:
+
+```text
+Host vps-edge
+    HostName 10.255.255.1
+    User admin
+    IdentityFile ~/.ssh/<private key of admin>
+    IdentitiesOnly yes
+    HostKeyAlias <public address of the server>
+    ProxyJump <user>@<address of the server at home>
+```
+
+`HostKeyAlias` uses the host key that your workstation already knows for the public
+address. The private key stays on the workstation. The server at home only forwards
+the encrypted connection.
+
+The tunnel does not depend on the address of your home, because the server at home
+opens it. The [configuration](https://git.rphilipsen.nl/ronald245/home-ops/src/branch/main/opentofu/host/files/ipv6)
+of that end is in the repository `home-ops`.
+
+### Open a root shell without SSH
+
+Use this if SSH does not work, for example because the server at home is off. No
+user has a password, so the login prompt on the screen does not help. But GRUB, the
+boot menu, can start a root shell. You need the netcup panel. The restart stops
+the public services for about a minute.
+
+1. Open the screen of the server in the netcup panel and restart the server. The
+   GRUB menu shows for only one second, so press an arrow key again and again during
+   the start.
+2. Select the first entry and press `e`. Go to the line that starts with `linux`,
+   press the key End, and add a space and this text:
+
+   ```text
+   systemd.debug_shell=1
+   ```
+
+3. Press Ctrl+X. The server starts as usual. This change is for one start only.
+4. When the login prompt shows, press Ctrl+Alt+F9. This opens a root shell. The
+   keyboard has the US layout.
+5. If you need SSH from outside, open it until the next restart:
+
+   ```sh
+   nft insert rule inet vps_edge input tcp dport 22 accept
+   ```
+
+   Then assign a policy in the netcup panel that accepts TCP 22 from your current
+   address, and log in to the public address.
+6. When you are ready, remove that policy and restart the server. The restart closes
+   the root shell and the rule. Until then, everyone with access to the panel has a
+   root shell.
+
+This works in the virtual machine of the tests. It is not tested on netcup yet.
+
+If GRUB does not work either, start the
+[rescue system](https://www.netcup.com/en/helpcenter/documentation/server/rescue-system)
+in the netcup panel. It is another Linux that shows you the disk of the server, and it
+gives you a password for `root`. The netcup firewall is off while it runs. The last
+way is to [install the server again](#recover-the-server). If the server itself still
+works and you can wait until 04:00, you can also release an image that opens SSH.
 
 ### Allow an image again
 

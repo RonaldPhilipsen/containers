@@ -144,6 +144,7 @@ diff - <(nft list chain inet vps_edge input | sed 's/^[[:space:]]*//' | grep 'ac
 iifname "lo" accept
 ct state established,related accept
 meta l4proto { icmp, ipv6-icmp } accept
+iifname "wg-home" ip saddr 10.255.255.2 ip daddr 10.255.255.1 tcp dport 22 accept
 iifname != "wg-home" tcp dport 22 accept
 tcp dport 443 accept
 udp dport 51820 accept
@@ -187,11 +188,13 @@ diff - <(wg-quick strip wg-home | grep -vE '^(#|$)') <<'CONF'
 ListenPort = 51821
 [Peer]
 PublicKey = GZK4c06s13XC72aCvfABz/VK/W66lKEJXzERDLZpbXc=
-AllowedIPs = 2a03:4000:20:367::/64
+AllowedIPs = 2a03:4000:20:367::/64, 10.255.255.2/32
 CONF
 # Without these two lines, wg-quick selects an MTU and routes by itself.
 grep -Fx 'MTU = 1420' /etc/wireguard/wg-home.conf
 grep -Fx 'Table = off' /etc/wireguard/wg-home.conf
+# The address for SSH from the server at home
+grep -Fx 'Address = 10.255.255.1/30' /etc/wireguard/wg-home.conf
 # The tunnel does not start without a good key. The boot check ignores it.
 [ -L /etc/systemd/system/wg-quick@wg-home.service.requires/vps-home-key.service ]
 if grep -rE 'wg-|vps-home' /usr/lib/greenboot; then exit 1; fi

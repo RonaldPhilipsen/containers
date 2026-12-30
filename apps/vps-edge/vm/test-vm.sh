@@ -718,7 +718,8 @@ block=2a03:4000:20:367::/64
     = $'. root 700\nwg-home.conf root 600\nwg-home.key root 600\nwg-home.pub root 644' ]
 [ "$(wg show wg-home public-key)" = "$(cat wg-home.pub)" ]
 [ "$(wg show wg-home listen-port)" = 51821 ]
-[ "$(wg show wg-home allowed-ips)" = "GZK4c06s13XC72aCvfABz/VK/W66lKEJXzERDLZpbXc="$'\t'"$block" ]
+[ "$(wg show wg-home allowed-ips)" = "GZK4c06s13XC72aCvfABz/VK/W66lKEJXzERDLZpbXc="$'\t'"$block 10.255.255.2/32" ]
+[ "$(ip -4 -o addr show dev wg-home | awk '{print $4}')" = 10.255.255.1/30 ]
 [ "$(cat /sys/class/net/wg-home/mtu)" = 1420 ]
 nmcli device
 [ "$(nmcli -g GENERAL.STATE device show wg-home)" = '10 (unmanaged)' ]
@@ -767,13 +768,17 @@ ip -n internet link set lo up
 ip -n internet link set eth0 up
 ip -n internet -6 route add default via 2001:db8:1::1
 wg set wg-home peer "$(wg show wg-home peers)" remove
-wg set wg-home peer "$(wg pubkey <home.key)" allowed-ips 2a03:4000:20:367::/64
+wg set wg-home peer "$(wg pubkey <home.key)" allowed-ips 2a03:4000:20:367::/64,10.255.255.2/32
 ip -n home link add wg-vps mtu 1420 type wireguard
 ip netns exec home wg set wg-vps private-key home.key peer "$(cat /etc/wireguard/wg-home.pub)" \
-    endpoint 192.0.2.1:51821 allowed-ips ::/0 persistent-keepalive 25
+    endpoint 192.0.2.1:51821 allowed-ips ::/0,0.0.0.0/0 persistent-keepalive 25
 ip -n home addr add 2a03:4000:20:367::1/64 dev wg-vps nodad
 # An address that does not belong to the home network
 ip -n home addr add 2001:db8:bad::1/64 dev wg-vps nodad
+ip -n home addr add 10.255.255.2/30 dev wg-vps
+# IPv4 addresses that the server must not accept in the tunnel
+ip -n home addr add 10.255.255.9/32 dev wg-vps
+ip -n home addr add 172.16.50.10/32 dev wg-vps
 ip -n home link set wg-vps up
 # advmss: ask for TCP packets of 1500 bytes, which are too large for the tunnel
 ip -n home -6 route add default dev wg-vps src 2a03:4000:20:367::1 advmss 1440
@@ -815,6 +820,51 @@ nft -f /etc/sysconfig/nftables.conf
 connect 22
 [ "$result" = closed ]
 SCRIPT
+    check "only the server at home reaches SSH through the tunnel" <<'SCRIPT'
+cat >/run/vm-test/connect.py <<'PYTHON'
+import socket, sys
+source, target, port = sys.argv[1:]
+try:
+    with socket.create_connection((target, int(port)), 3, (source, 0)) as connection:
+        print("open" if connection.recv(4) == b"SSH-" else "no SSH")
+except OSError:
+    print("closed")
+PYTHON
+# ssh_from <source> <target> <open|closed>
+ssh_from() {
+    local result
+    result=$(ip netns exec home python3 /run/vm-test/connect.py "$1" "$2" 22)
+    echo "SSH from $1 to $2: $result"
+    [ "$result" = "$3" ]
+}
+public=2a0a:4cc0:c1:3c1d:4867:6aff:fe8b:e7ba
+home_peer=$(wg show wg-home peers)
+tunnel_ips=2a03:4000:20:367::/64,10.255.255.2/32
+ip -n home route add 159.195.20.131/32 dev wg-vps
+all_closed() {
+    # A device at home has a source address in the block
+    ssh_from 2a03:4000:20:367::1 "$public" closed
+    ssh_from 10.255.255.2 159.195.20.131 closed
+    ssh_from 172.16.50.10 10.255.255.1 closed
+    ssh_from 10.255.255.9 10.255.255.1 closed
+}
+ssh_from 10.255.255.2 10.255.255.1 open
+all_closed
+# WireGuard drops the two wrong IPv4 sources already. The firewall does it too.
+for address in 172.16.50.10 10.255.255.9; do ip route add "$address/32" dev wg-home; done
+wg set wg-home peer "$home_peer" allowed-ips "$tunnel_ips,10.255.255.9/32,172.16.50.10/32"
+all_closed
+nft insert rule inet vps_edge input iifname wg-home tcp dport 22 accept
+ssh_from 2a03:4000:20:367::1 "$public" open
+ssh_from 10.255.255.2 159.195.20.131 open
+ssh_from 172.16.50.10 10.255.255.1 open
+ssh_from 10.255.255.9 10.255.255.1 open
+nft -f /etc/sysconfig/nftables.conf
+all_closed
+wg set wg-home peer "$home_peer" allowed-ips "$tunnel_ips"
+for address in 172.16.50.10 10.255.255.9; do ip route del "$address/32" dev wg-home; done
+ip -n home route del 159.195.20.131/32 dev wg-vps
+SCRIPT
     check "the internet cannot open a connection to home" <<'SCRIPT'
 reach() {
     ip netns exec internet ping -c 2 -W 2 2a03:4000:20:367::1 && result=ping || result=
@@ -847,13 +897,13 @@ send() {
 }
 [ "$(send)" = 0 ]
 # WireGuard drops them already. The firewall does it too.
-wg set wg-home peer "$(wg show wg-home peers)" allowed-ips 2a03:4000:20:367::/64,2001:db8:bad::/64
+wg set wg-home peer "$(wg show wg-home peers)" allowed-ips 2a03:4000:20:367::/64,10.255.255.2/32,2001:db8:bad::/64
 [ "$(send)" = 0 ]
 nft insert rule inet vps_edge forward iifname wg-home accept
 [ "$(send)" = 3 ]
 nft -f /etc/sysconfig/nftables.conf
 [ "$(send)" = 0 ]
-wg set wg-home peer "$(wg show wg-home peers)" allowed-ips 2a03:4000:20:367::/64
+wg set wg-home peer "$(wg show wg-home peers)" allowed-ips 2a03:4000:20:367::/64,10.255.255.2/32
 SCRIPT
     check "the server answers a packet of 1500 bytes with \"packet too big\", and a large file arrives" <<'SCRIPT'
 # known_mtu: the MTU for the way to home that this answer gave to the internet
