@@ -7,7 +7,7 @@ variable "APP" {
 // First-party app: VERSION is the image version, bumped by hand.
 // CI refuses to push a tag that already exists in GHCR.
 variable "VERSION" {
-  default = "0.1.0"
+  default = "0.1.1"
 }
 
 variable "SOURCE" {

@@ -102,7 +102,7 @@ CMD ["--backend=drm", "--shell=kiosk"]
 ARG VERSION=devel
 LABEL \
     org.opencontainers.image.title="weston" \
-    org.opencontainers.image.description="weston and seatd for a kiosk pod" \
+    org.opencontainers.image.description="Weston compositor and seatd for a Wayland kiosk pod" \
     org.opencontainers.image.url="https://github.com/RonaldPhilipsen/containers" \
     org.opencontainers.image.source="https://github.com/RonaldPhilipsen/containers" \
     org.opencontainers.image.licenses="MIT" \

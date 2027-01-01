@@ -183,6 +183,9 @@ jobs:
           echo "::error::Tag appeared in GHCR during the build; refusing to overwrite it."
           exit 1
 
+      # The package page of GHCR shows the annotation of the image index, not the
+      # label. The local build gets none, because Docker cannot load an image
+      # with index annotations.
       - name: Push App
         if: ${{ steps.decide.outputs.push == 'true' }}
         uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
@@ -196,6 +199,7 @@ jobs:
             *.labels.org.opencontainers.image.version=${{ steps.app-options.outputs.version }}
             *.labels.org.opencontainers.image.revision=${{ github.sha }}
             *.output=type=image,push=true
+            ${{ steps.app-options.outputs.annotation-set }}
             *.platform=${{ steps.app-options.outputs.platforms }}
             *.attest=type=provenance,mode=max,version=v1
             *.attest=type=sbom
@@ -376,7 +380,7 @@ jobs:
       # A run step, because the runner clones a remote action before the job,
       # and a failed clone stops the job.
       - name: Install oras
-        if: ${{ steps.decide.outputs.push == 'true' && !contains(fromJSON('["actions-runner", "forgejo-job", "vchord", "vps-edge"]'), inputs.app) }}
+        if: ${{ steps.decide.outputs.push == 'true' && !contains(fromJSON('["actions-runner", "forgejo-job", "vps-edge"]'), inputs.app) }}
         continue-on-error: true
         env:
           ORAS_VERSION: 1.4.0
@@ -390,7 +394,7 @@ jobs:
           tar -xzf "$dir/oras.tar.gz" -C "$dir" oras
 
       - name: Copy the image to atcr.io
-        if: ${{ steps.decide.outputs.push == 'true' && !contains(fromJSON('["actions-runner", "forgejo-job", "vchord", "vps-edge"]'), inputs.app) }}
+        if: ${{ steps.decide.outputs.push == 'true' && !contains(fromJSON('["actions-runner", "forgejo-job", "vps-edge"]'), inputs.app) }}
         continue-on-error: true
         env:
           ATCR_APP_PASSWORD: ${{ secrets.ATCR_APP_PASSWORD }}

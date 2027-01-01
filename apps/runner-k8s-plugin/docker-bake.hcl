@@ -21,7 +21,7 @@ variable "UPSTREAM_COMMIT" {
 // image tag, is major.minor.patch.build. Never reset BUILD, because Renovate
 // in home-ops orders the tags by it.
 variable "BUILD" {
-  default = "2"
+  default = "3"
 }
 
 variable "VERSION" {

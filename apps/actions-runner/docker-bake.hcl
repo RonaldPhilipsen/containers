@@ -15,7 +15,7 @@ variable "RUNNER_VERSION" {
 }
 
 variable "BUILD" {
-  default = "1"
+  default = "2"
 }
 
 variable "VERSION" {

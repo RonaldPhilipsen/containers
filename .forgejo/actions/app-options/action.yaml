@@ -9,6 +9,9 @@ inputs:
     required: true
 
 outputs:
+  annotation-set:
+    description: Bake override for the description annotation, or empty
+    value: ${{ steps.options.outputs.annotation-set }}
   platforms:
     description: Platforms
     value: ${{ steps.options.outputs.platforms }}
@@ -37,10 +40,16 @@ runs:
         # called workflow. Forgejo has one counter for all runs of a repository.
         RUN_NUMBER: ${{ github.run_number }}
       run: |
-        PLATFORMS=$(\
-            docker buildx bake image-all --print --progress=quiet \
-                | jq --raw-output --compact-output '.target."image-all".platforms | join(",")' \
-        )
+        PRINT=$(docker buildx bake image-all --print --progress=quiet)
+        PLATFORMS=$(jq --raw-output '.target."image-all".platforms | join(",")' <<< "$PRINT")
+        # The first line only, so that the output stays one line
+        DESCRIPTION=$(jq --raw-output '.target."image-all".labels["org.opencontainers.image.description"] // "" | split("\n")[0] // ""' <<< "$PRINT")
+        ANNOTATION_SET=""
+        if [[ -n "$DESCRIPTION" ]]; then
+            ANNOTATION_SET="*.annotations=index,manifest:org.opencontainers.image.description=${DESCRIPTION}"
+        else
+            echo "::warning::docker-bake.hcl has no description label. No annotation."
+        fi
         SOURCE=$(\
             docker buildx bake --list type=variables,format=json --progress=quiet \
                 | jq --raw-output '.[] | select(.name == "SOURCE") | .value' \
@@ -52,6 +61,7 @@ runs:
 
         OPTIONS=$(../../.forgejo/scripts/release-options.sh . "$VERSION" "$RUN_NUMBER") || exit 1
 
+        echo "annotation-set=${ANNOTATION_SET}" >> "$GITHUB_OUTPUT"
         echo "platforms=${PLATFORMS}" >> "$GITHUB_OUTPUT"
         echo "source=${SOURCE}" >> "$GITHUB_OUTPUT"
         echo "$OPTIONS" >> "$GITHUB_OUTPUT"

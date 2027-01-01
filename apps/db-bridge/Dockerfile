@@ -74,7 +74,7 @@ ENTRYPOINT ["/usr/local/bin/db-bridge"]
 ARG VERSION=devel
 LABEL \
     org.opencontainers.image.title="db-bridge" \
-    org.opencontainers.image.description="spiffe-helper + mTLS Postgres bridge sidecar" \
+    org.opencontainers.image.description="Sidecar that connects an application to Postgres over mTLS with a SPIFFE identity" \
     org.opencontainers.image.url="https://github.com/RonaldPhilipsen/containers" \
     org.opencontainers.image.source="https://github.com/RonaldPhilipsen/containers" \
     org.opencontainers.image.version="${VERSION}"

@@ -15,7 +15,7 @@ variable "UPSTREAM_VERSION" {
 }
 
 variable "BUILD" {
-  default = "1"
+  default = "2"
 }
 
 variable "VERSION" {
@@ -38,7 +38,7 @@ target "image" {
   }
   labels = {
     "org.opencontainers.image.source" = "https://github.com/RonaldPhilipsen/containers"
-    "org.opencontainers.image.description" = "weston and seatd for a kiosk pod"
+    "org.opencontainers.image.description" = "Weston compositor and seatd for a Wayland kiosk pod"
   }
 }
 

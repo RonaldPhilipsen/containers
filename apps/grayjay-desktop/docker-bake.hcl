@@ -23,7 +23,7 @@ variable "UPSTREAM_SHA256" {
 }
 
 variable "BUILD" {
-  default = "1"
+  default = "2"
 }
 
 variable "VERSION" {

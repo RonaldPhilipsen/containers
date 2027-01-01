@@ -8,7 +8,7 @@ variable "APP" {
 // with its updates. Raise it by hand for other changes.
 // CI refuses to push a tag that already exists in GHCR.
 variable "VERSION" {
-  default = "1.4.2"
+  default = "1.4.3"
 }
 
 variable "SOURCE" {
@@ -26,7 +26,7 @@ target "image" {
   }
   labels = {
     "org.opencontainers.image.source" = "https://github.com/RonaldPhilipsen/containers"
-    "org.opencontainers.image.description" = "spiffe-helper + mTLS Postgres bridge sidecar"
+    "org.opencontainers.image.description" = "Sidecar that connects an application to Postgres over mTLS with a SPIFFE identity"
   }
 }
 

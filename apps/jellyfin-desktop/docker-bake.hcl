@@ -16,7 +16,7 @@ variable "UPSTREAM_VERSION" {
 }
 
 variable "BUILD" {
-  default = "5"
+  default = "6"
 }
 
 variable "VERSION" {

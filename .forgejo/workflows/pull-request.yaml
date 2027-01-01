@@ -31,7 +31,7 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           APPS=$(git diff --name-only "$BASE"..."$HEAD" -- apps/ | cut -d/ -f2 | sort -u)
-          JSON=$(for a in $APPS; do [[ -d "apps/$a" ]] && echo "$a"; done | jq --raw-input --slurp --compact-output 'split("\n") | map(select(length > 0))')
+          JSON=$(for a in $APPS; do if [[ -d "apps/$a" ]]; then echo "$a"; fi; done | jq --raw-input --slurp --compact-output 'split("\n") | map(select(length > 0))')
           echo "apps=${JSON}" >> "$GITHUB_OUTPUT"
           echo "apps: ${JSON}"
 
