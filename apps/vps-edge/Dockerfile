@@ -79,14 +79,14 @@ RUN rm /usr/lib/bootupd/grub2-static/configs.d/30_uefi-firmware.cfg
 # Git does not keep the exact file modes, so set those that matter.
 RUN \
     chmod 0750 /etc/sudoers.d \
-    && chmod 0755 /usr/libexec/vps-update /usr/libexec/vps-reject-image /usr/libexec/vps-grubenv /usr/libexec/vps-check-install /usr/libexec/otelcol-repair /usr/libexec/vps-home-key \
+    && chmod 0755 /usr/libexec/vps-update /usr/libexec/vps-reject-image /usr/libexec/vps-grubenv /usr/libexec/vps-check-install /usr/libexec/otelcol-repair /usr/libexec/vps-home-key /usr/libexec/vps-metrics \
     && chmod 0440 /etc/sudoers.d/vps-edge \
     && chmod 0644 /usr/share/vps-edge/authorized_keys /usr/share/vps-edge/cosign.pub \
     && chmod 0600 /etc/NetworkManager/system-connections/vps-edge.nmconnection \
     && chmod 0700 /etc/wireguard \
     && chmod 0600 /etc/wireguard/wg-home.conf \
     && systemd-sysusers vps-edge.conf \
-    && systemctl enable nftables.service sshd.service chronyd.service greenboot-healthcheck.service prometheus-node-exporter.service otelcol.service bootc-fetch-apply-updates.timer vps-home-key.service wg-quick@wg-home.service \
+    && systemctl enable nftables.service sshd.service chronyd.service greenboot-healthcheck.service prometheus-node-exporter.service otelcol.service bootc-fetch-apply-updates.timer vps-home-key.service vps-metrics.timer wg-quick@wg-home.service \
     && systemctl mask rpm-ostree-countme.timer
 
 # OCI image labels. Keep this block last so that changed values only rebuild this step.

@@ -45,7 +45,7 @@ receivers:
           static_configs:
             - targets: [127.0.0.1:9091]
         # The dashboard and the alerts for nodes read these series, and
-        # vps-update writes the vps_ series. The state of a systemd unit is one
+        # vps-update and vps-metrics write the vps_ series. The state of a systemd unit is one
         # series for each possible state, so keep only the failed state.
         # transform/node sets the job and the instance.
         - job_name: node
@@ -58,6 +58,18 @@ receivers:
             - source_labels: [__name__, state]
               regex: node_systemd_unit_state;(activating|active|deactivating|inactive)
               action: drop
+            # One disk has all these folders, so one full disk would give an
+            # alert for each of them. Keep only /var. The dashboard looks for
+            # "/", which node-exporter does not have, because the root of
+            # bootc is not a disk. /sysroot is read-only, and the alerts
+            # ignore such a file system.
+            - source_labels: [__name__, mountpoint]
+              regex: node_filesystem_.*;/(boot|etc|sysroot.*)
+              action: drop
+            - source_labels: [__name__, mountpoint]
+              regex: node_filesystem_.*;/var
+              target_label: mountpoint
+              replacement: /
         # The collector watches itself: the failures of the exporter and the
         # receivers, and the size and the capacity of the queues.
         - job_name: otelcol

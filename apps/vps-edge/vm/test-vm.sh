@@ -697,6 +697,20 @@ hostnamectl
 [ "$(uname -n)" = vps-edge ]
 curl -fsS http://127.0.0.1:9100/metrics | grep '^node_uname_info{.*nodename="vps-edge"'
 SCRIPT
+    check "node-exporter has the disk, the restarts and the file of vps-metrics" <<'SCRIPT'
+# systemd sends no line to the journal for each run
+systemctl start vps-metrics.service
+[ "$(systemctl is-active vps-metrics.timer)" = active ]
+[ -z "$(journalctl -b --no-pager -o cat -u vps-metrics.service)" ]
+curl -fsS http://127.0.0.1:9100/metrics >/run/vm-metrics
+grep '^node_filesystem_' /run/vm-metrics | grep -E '_(size_bytes|readonly)'
+# otelcol.yaml renames /var, because node-exporter has no "/"
+grep '^node_filesystem_readonly{.*mountpoint="/var"} 0$' /run/vm-metrics
+if grep '^node_filesystem_.*mountpoint="/"' /run/vm-metrics; then exit 1; fi
+grep '^node_systemd_service_restart_total{name="towonel.service"} ' /run/vm-metrics
+grep '^vps_home_tunnel_last_handshake_timestamp_seconds 0$' /run/vm-metrics
+grep '^vps_hub_certificate_expiry_timestamp_seconds ' /run/vm-metrics
+SCRIPT
     check "a gateway that does not answer does not delay the boot" <<'SCRIPT'
 if ping -c 1 -W 2 159.195.20.1; then exit 1; fi
 ready=$(($(systemctl show -P ActiveEnterTimestampMonotonic greenboot-healthcheck.service) / 1000000))
@@ -802,6 +816,13 @@ for ((i = 0; i < 20; i++)); do
 done
 wg show wg-home
 exit 1
+SCRIPT
+    check "vps-metrics writes the time of the handshake" <<'SCRIPT'
+systemctl start vps-metrics.service
+time=$(sed -n 's/^vps_home_tunnel_last_handshake_timestamp_seconds //p' /var/lib/vps-edge/metrics/vps-metrics.prom)
+echo "handshake at $time"
+[ "$time" = "$(wg show wg-home latest-handshakes | cut -f 2)" ]
+[ "$time" -gt 0 ]
 SCRIPT
     check "home reaches the internet with a ping and with TCP" <<'SCRIPT'
 ip netns exec home ping -c 3 -W 2 2001:db8:1::2

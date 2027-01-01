@@ -161,7 +161,7 @@ SCRIPT
 # them is enabled.
 check "units are enabled" <<'SCRIPT'
 for unit in nftables sshd chronyd greenboot-healthcheck prometheus-node-exporter otelcol \
-    vps-home-key wg-quick@wg-home; do
+    vps-home-key vps-metrics.timer wg-quick@wg-home; do
     systemctl is-enabled "$unit" || { echo "$unit is not enabled"; exit 1; }
 done
 SCRIPT
@@ -1787,7 +1787,13 @@ echo "ok: an unknown name closes the connection, and the hub keeps running"
 # Run the program of prometheus-node-exporter.service next to Caddy.
 exporter=$(docker run -d --network "container:$edge" "$IMAGE" bash -euo pipefail -c '
     systemd-tmpfiles --create --prefix=/var/lib
-    echo "vps_update_last_success_timestamp_seconds 1000" >/var/lib/vps-edge/metrics/test.prom
+    {
+        echo "vps_update_last_success_timestamp_seconds 1000"
+        # The container does not have the file systems of the server.
+        for folder in /boot /etc /sysroot /sysroot/ostree/deploy/default/var /tmp /var; do
+            echo "node_filesystem_test_bytes{mountpoint=\"$folder\"} 1"
+        done
+    } >/var/lib/vps-edge/metrics/test.prom
     command=$(systemctl cat prometheus-node-exporter.service | sed -n "s/^ExecStart=//p" | tail -n 1)
     exec runuser -u prometheus -- $command')
 containers+=("$exporter")
@@ -1802,6 +1808,38 @@ expect_metric 9090 '^towonel_edge_'
 expect_metric 9091 '^towonel_hub_'
 expect_metric 9100 '^vps_update_last_success_timestamp_seconds 1000$'
 echo "ok: the metrics are on the loopback ports"
+
+# The times of the tunnel and the certificate. The container has the network of
+# Towonel, and no tunnel, so "wg" is not real.
+docker run --rm -i --network "container:$edge" "$IMAGE" bash -euo pipefail -s <<'SCRIPT' \
+    || fail "vps-metrics writes the times of the tunnel and the certificate"
+systemd-tmpfiles --create --prefix=/var/lib
+mkdir /tmp/stubs
+# expect <handshake>: run the program and compare the file with the values.
+expect() {
+    PATH=/tmp/stubs:$PATH /usr/libexec/vps-metrics
+    cat "$file"
+    [ "$(stat -c '%U %a' "$file")" = 'root 644' ]
+    [ "$(ls /var/lib/vps-edge/metrics)" = vps-metrics.prom ]
+    grep -Fx "vps_home_tunnel_last_handshake_timestamp_seconds $1" "$file"
+    expiry=$(sed -n 's/^vps_hub_certificate_expiry_timestamp_seconds //p' "$file")
+}
+file=/var/lib/vps-edge/metrics/vps-metrics.prom
+printf '#!/bin/bash\n[ "$*" = "show wg-home latest-handshakes" ] && printf "key=\\t1700000000\\n"\n' >/tmp/stubs/wg
+chmod +x /tmp/stubs/wg
+expect 1700000000
+# Caddy makes this certificate itself, for 12 hours.
+[ "$expiry" -gt "$(date +%s)" ]
+[ "$expiry" -le "$(($(date +%s) + 86400))" ]
+printf '#!/bin/bash\nexit 1\n' >/tmp/stubs/wg
+expect 0
+# Nothing listens on this port.
+sed 's/127.0.0.1:443/127.0.0.1:1/' /usr/libexec/vps-metrics >/tmp/vps-metrics
+grep -F 127.0.0.1:1 /tmp/vps-metrics
+bash /tmp/vps-metrics
+grep -Fx 'vps_hub_certificate_expiry_timestamp_seconds 0' "$file"
+SCRIPT
+echo "ok: vps-metrics writes the times of the tunnel and the certificate"
 
 # This container has the network of Towonel, so it has the same loopback.
 system=$(docker run -d --network "container:$edge" "${telemetry_options[@]}" "$IMAGE" sleep infinity)
@@ -1820,6 +1858,8 @@ arrives "the metric of the node exporter" 'any(metrics; .name == "node_load1"
     and .attributes.job == "node-exporter" and .attributes.instance == "vps-edge")'
 arrives "the metric of the updates" 'any(metrics; .name == "vps_update_last_success_timestamp_seconds"
     and .value == 1000 and .attributes.job == "node-exporter" and .attributes.instance == "vps-edge")'
+arrives "the disk as /, and /tmp" '[metrics | select(.name == "node_filesystem_test_bytes")
+    | .attributes.mountpoint] | unique == ["/", "/tmp"]'
 arrives "a metric of the edge" 'any(metrics; .name | startswith("towonel_edge_"))'
 arrives "a metric of the hub" 'any(metrics; .name | startswith("towonel_hub_"))'
 arrives "the queue size of the collector" 'any(metrics; .name == "otelcol_exporter_queue_size")'

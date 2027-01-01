@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# vps-metrics.timer starts this each minute. It writes the metrics that no other
+# program on this server has, for node-exporter. If it cannot read a value, it
+# writes 0. An alert compares each time with the clock, so 0 also gives an alert.
+set -euo pipefail
+
+file=/var/lib/vps-edge/metrics/vps-metrics.prom
+
+# The tunnel has one peer. The server at home sends a packet every 25 seconds, so
+# a tunnel that works has a new handshake about every two minutes.
+handshake=$(wg show wg-home latest-handshakes | cut -f 2) || handshake=0
+[[ "$handshake" =~ ^[0-9]+$ ]] || handshake=0
+
+# Ask Caddy, and do not read its files, so this is the certificate that it uses.
+expiry=0
+end=$(timeout 10 openssl s_client -connect 127.0.0.1:443 -servername hub.rphilipsen.nl </dev/null 2>/dev/null \
+    | openssl x509 -noout -enddate 2>/dev/null) || end=""
+if [[ "$end" == notAfter=?* ]]; then
+    expiry=$(date -d "${end#notAfter=}" +%s)
+fi
+
+# node-exporter must not see a file that is not complete.
+cat >"$file.new" <<EOF
+# HELP vps_home_tunnel_last_handshake_timestamp_seconds Last handshake of the tunnel to the home network, 0 if there is none.
+# TYPE vps_home_tunnel_last_handshake_timestamp_seconds gauge
+vps_home_tunnel_last_handshake_timestamp_seconds $handshake
+# HELP vps_hub_certificate_expiry_timestamp_seconds End of the certificate of the hub, 0 if Caddy gives none.
+# TYPE vps_hub_certificate_expiry_timestamp_seconds gauge
+vps_hub_certificate_expiry_timestamp_seconds $expiry
+EOF
+chmod 0644 "$file.new"
+mv "$file.new" "$file"

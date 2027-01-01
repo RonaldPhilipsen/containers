@@ -1,0 +1,9 @@
+[Unit]
+Description=Write the metrics of the tunnel and the certificate
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/vps-metrics
+TimeoutStartSec=30
+# Without this, systemd writes lines to the journal each minute.
+LogLevelMax=notice

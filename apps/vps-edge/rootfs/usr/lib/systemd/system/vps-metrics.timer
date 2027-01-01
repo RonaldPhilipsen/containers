@@ -1,0 +1,8 @@
+[Unit]
+Description=Write the metrics of the tunnel and the certificate each minute
+
+[Timer]
+OnCalendar=minutely
+
+[Install]
+WantedBy=timers.target
