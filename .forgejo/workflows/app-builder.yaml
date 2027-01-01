@@ -6,7 +6,8 @@ name: App Builder
 
 on:
   # The caller passes the secret GHCR_TOKEN, a GitHub token (classic) with
-  # write:packages. Forgejo does not support a list of secrets here.
+  # write:packages. The release caller also passes ATCR_APP_PASSWORD, which
+  # is optional. Forgejo does not support a list of secrets here.
   workflow_call:
     inputs:
       app:
@@ -368,3 +369,51 @@ jobs:
           else
               echo "Built and tested \`${APP}\` ${VERSION}; nothing pushed." >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      # A second copy for the AT Protocol registry atcr.io. The service is
+      # young, so a failure here must never stop a release.
+      # The list in the two conditions names the apps that get no copy.
+      # A run step, because the runner clones a remote action before the job,
+      # and a failed clone stops the job.
+      - name: Install oras
+        if: ${{ steps.decide.outputs.push == 'true' && !contains(fromJSON('["actions-runner", "forgejo-job", "vchord", "vps-edge"]'), inputs.app) }}
+        continue-on-error: true
+        env:
+          ORAS_VERSION: 1.4.0
+          ORAS_SHA256: d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1
+        run: |
+          dir="$RUNNER_TEMP/oras"
+          mkdir -p "$dir"
+          curl -fsSL --max-time 120 -o "$dir/oras.tar.gz" \
+            "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_linux_amd64.tar.gz"
+          echo "$ORAS_SHA256  $dir/oras.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/oras.tar.gz" -C "$dir" oras
+
+      - name: Copy the image to atcr.io
+        if: ${{ steps.decide.outputs.push == 'true' && !contains(fromJSON('["actions-runner", "forgejo-job", "vchord", "vps-edge"]'), inputs.app) }}
+        continue-on-error: true
+        env:
+          ATCR_APP_PASSWORD: ${{ secrets.ATCR_APP_PASSWORD }}
+          SOURCE: ${{ steps.image.outputs.name }}@${{ steps.digest.outputs.digest }}
+          TARGET: atcr.io/rphilipsen.nl/${{ inputs.app }}:${{ steps.app-options.outputs.version }}
+          CHANNEL: ${{ steps.app-options.outputs.channel }}
+        run: |
+          oras="$RUNNER_TEMP/oras/oras"
+          if [ ! -x "$oras" ]; then
+            echo "::warning::oras is not installed. No copy to $TARGET."
+            exit 0
+          fi
+          if [ -z "$ATCR_APP_PASSWORD" ]; then
+            echo "::warning::The secret ATCR_APP_PASSWORD is not set. No copy to atcr.io."
+            exit 0
+          fi
+          if ! echo "$ATCR_APP_PASSWORD" | timeout 60 "$oras" login atcr.io --username rphilipsen.nl --password-stdin; then
+            echo "::warning::The login to atcr.io failed. No copy to $TARGET."
+            exit 1
+          fi
+          for target in "$TARGET" ${CHANNEL:+"atcr.io/rphilipsen.nl/$APP:$CHANNEL"}; do
+            if ! timeout 1800 "$oras" cp -r "$SOURCE" "$target"; then
+              echo "::warning::The copy to $target failed."
+              exit 1
+            fi
+          done

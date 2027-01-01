@@ -1,6 +1,7 @@
 # containers
 
 Personal container images, published to `ghcr.io/ronaldphilipsen/<app>`.
+A copy of each app except `actions-runner`, `forgejo-job`, `vchord` and `vps-edge` is also on `atcr.io/rphilipsen.nl/<app>`; a pull from there needs an AT Protocol login.
 
 The layout and CI approach follow
 [home-operations/containers](https://github.com/home-operations/containers),
