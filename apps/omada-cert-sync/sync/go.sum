@@ -14,3 +14,5 @@ github.com/RonaldPhilipsen/omada v0.4.2 h1:nGZYjCAPoFrX9pxC4FUWLuBjV77bjEsT+pycR
 github.com/RonaldPhilipsen/omada v0.4.2/go.mod h1:QkdcryGyUTe5Pe00Mx9STwu0KhwMMuovOlsBg1LKQBg=
 github.com/RonaldPhilipsen/omada v0.4.3 h1:LvwxFK1yLHdvWH77zBc1HzbwZCGo9inm5i77c2SxBWI=
 github.com/RonaldPhilipsen/omada v0.4.3/go.mod h1:NP3c68nUpgMKtTXFot1GCwIG2kvcKeRyBNWHlPGfu4A=
+github.com/RonaldPhilipsen/omada v0.4.4 h1:88Z6rxFHOvrdkvjjVFh6r3243sd2a0TRXRSlkewwMWA=
+github.com/RonaldPhilipsen/omada v0.4.4/go.mod h1:K0aiLawMuyG/DtWskJYEEhPDEOGbS5ZRJCxgb+FR17M=
